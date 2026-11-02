@@ -1,0 +1,246 @@
+// 集成测试：真实 spawn MCP 服务器与钩子进程，验证协议、错误路径与并发分发。
+// 不依赖真实可达的 ssh 主机（用不可路由地址触发失败路径）。运行：node --test test/
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PLUGIN_SCRIPT = (f) => path.join(ROOT, "scripts", f);
+const lib = await import(`file://${path.join(ROOT, "lib", "common.mjs").replaceAll("\\", "/")}`);
+const MANIFEST = JSON.parse(readFileSync(path.join(ROOT, ".zcode-plugin", "plugin.json"), "utf8"));
+const WORK = path.join(os.tmpdir(), "rs-it-work");
+
+function freshWs(name) {
+  const dir = path.join(WORK, name);
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function startServer(cwd, env) {
+  const server = spawn("node", [PLUGIN_SCRIPT("mcp-server.mjs")], {
+    cwd,
+    env: {
+      ...process.env,
+      ZCODE_REMOTE_SUDO_PASS: "",
+      ZCODE_REMOTE_LOCAL_ALLOW: "",
+      ZCODE_REMOTE_PROMPT_DISABLED: "1", // 集成测试禁用弹窗，保持行为确定
+      ...env,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let buf = "";
+  const waiter = new Map();
+  let nextId = 1;
+  const t0 = Date.now();
+  server.stdout.on("data", (ch) => {
+    buf += ch.toString("utf8");
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (line === "") continue;
+      const m = JSON.parse(line);
+      if (waiter.has(m.id)) {
+        waiter.get(m.id)({ msg: m, at: Date.now() - t0 });
+        waiter.delete(m.id);
+      }
+    }
+  });
+  server.stderr.on("data", () => { /* 仅噪声 */ });
+  const send = (o) => server.stdin.write(JSON.stringify(o) + "\n");
+  const call = (method, params, timeoutMs = 60000) =>
+    new Promise((resolve) => {
+      const id = nextId++;
+      waiter.set(id, resolve);
+      send({ jsonrpc: "2.0", id, method, params });
+      setTimeout(() => {
+        if (waiter.has(id)) { waiter.delete(id); resolve({ msg: { timeout: true } }); }
+      }, timeoutMs);
+    });
+  return { server, call, send };
+}
+
+const stop = (s) => s.server.kill();
+
+test.before(async () => {
+  rmSync(WORK, { recursive: true, force: true });
+});
+test.after(async () => {
+  // Windows 句柄释放有竞态，延迟尽力清理
+  await new Promise((r) => setTimeout(r, 300));
+  rmSync(WORK, { recursive: true, force: true });
+});
+
+test("initialize 报告清单版本；tools/list 与处理器一致", async () => {
+  const ws = freshWs("t-init");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-init-cfg.json") });
+  const init = await s.call("initialize", { protocolVersion: "2024-11-05" });
+  assert.equal(init.msg.result?.serverInfo?.version, MANIFEST.version);
+  s.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const list = await s.call("tools/list", {});
+  const names = (list.msg.result?.tools ?? []).map((t) => t.name);
+  assert.equal(names.length, 16);
+  assert.ok(["exec", "task_start", "task_stop", "upload", "download", "set_config"].every((n) => names.includes(n)));
+  stop(s);
+});
+
+test("status 未配置提示；set_config 持久化且脱敏", async () => {
+  const ws = freshWs("t-cfg");
+  const cfg = path.join(WORK, "t-cfg.json");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: cfg });
+  const st0 = await s.call("tools/call", { name: "status", arguments: {} });
+  assert.match(st0.msg.result?.content?.[0]?.text ?? "", /remote-setup|未配置/);
+  const SECRET = "S3cretP@ss!'x";
+  const set = await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/tmp/p", sudoPass: SECRET } });
+  const setText = set.msg.result?.content?.[0]?.text ?? "";
+  assert.ok(!setText.includes(SECRET));
+  const saved = JSON.parse(readFileSync(cfg, "utf8"));
+  assert.equal(saved.sudoPass, SECRET);
+  assert.ok(!("stopWaitSeconds" in saved), "stopWaitSeconds 已随 0.11.0 移除");
+  const st = await s.call("tools/call", { name: "status", arguments: {} });
+  assert.match(st.msg.result?.content?.[0]?.text ?? "", /sudo提权=已配置/);
+  stop(s);
+});
+
+test("错误路径：Windows 路径拒绝 / 未知工具 / 非法 JSON 后存活 / 下载失败不落盘", async () => {
+  const ws = freshWs("t-err");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-err.json") });
+  await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/tmp/p" } });
+  const rd = await s.call("tools/call", { name: "read", arguments: { path: "E:\\x\\a.txt" } });
+  assert.ok(rd.msg.result?.isError === true);
+  assert.match(rd.msg.result?.content?.[0]?.text ?? "", /Windows 本地路径/);
+  const unk = await s.call("tools/call", { name: "nope", arguments: {} });
+  assert.ok(unk.msg.result?.isError === true);
+  const badId = await s.call("tools/call", { name: "task_result", arguments: { id: 'x"; rm -rf /' } });
+  assert.match(badId.msg.result?.content?.[0]?.text ?? "", /非法任务 id/);
+  const target = path.join(WORK, "should-not-exist.bin");
+  const dl = await s.call("tools/call", { name: "download", arguments: { remotePath: "a.bin", localPath: target } });
+  assert.ok(dl.msg.result?.isError === true);
+  assert.ok(!existsSync(target));
+  s.server.stdin.write("not json\n");
+  const ping = await s.call("ping", {});
+  assert.ok(ping.msg.result && !ping.msg.error);
+  stop(s);
+});
+
+test("并发分发：慢 exec 挂起时 ping 秒回", async () => {
+  const ws = freshWs("t-conc");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-conc.json") });
+  await s.call("tools/call", { name: "set_config", arguments: { host: "10.255.255.1", root: "/tmp/p" } });
+  const after = await s.call("ping", {}); // 记录基准时刻
+  const slowP = s.call("tools/call", { name: "exec", arguments: { command: "echo slow", timeoutMs: 6000 } });
+  await new Promise((r) => setTimeout(r, 300));
+  const ping = await s.call("ping", {});
+  assert.ok(!ping.msg.error && ping.at - after.at < 5000, `ping 在 ${ping.at - after.at}ms 返回`);
+  const slow = await slowP;
+  assert.ok(slow.msg.result?.isError === true);
+  assert.match(slow.msg.result?.content?.[0]?.text ?? "", /失败/);
+  stop(s);
+});
+
+test("多主机档案：set_config 增删、未知档案报错、status 列出、exec 按 profile 路由", async () => {
+  const ws = freshWs("t-prof");
+  const cfg = path.join(WORK, "t-prof-cfg.json");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: cfg });
+  await s.call("tools/call", { name: "set_config", arguments: { host: "default.invalid", root: "/d" } });
+  const add = await s.call("tools/call", { name: "set_config", arguments: { profile: "prod", host: "nonexistent.invalid", root: "/p" } });
+  assert.match(add.msg.result?.content?.[0]?.text ?? "", /已保存主机档案 prod/);
+  const saved = JSON.parse(readFileSync(cfg, "utf8"));
+  assert.equal(saved.host, "default.invalid");       // 顶层不动
+  assert.equal(saved.hosts.prod.host, "nonexistent.invalid");
+  const badName = await s.call("tools/call", { name: "set_config", arguments: { profile: "非法 名", host: "x" } });
+  assert.match(badName.msg.result?.content?.[0]?.text ?? "", /档案名仅限/);
+  const st = await s.call("tools/call", { name: "status", arguments: {} });
+  assert.match(st.msg.result?.content?.[0]?.text ?? "", /主机档案=prod=nonexistent.invalid:\/p/);
+  const bad = await s.call("tools/call", { name: "exec", arguments: { command: "id", profile: "staging" } });
+  assert.match(bad.msg.result?.content?.[0]?.text ?? "", /未知主机档案「staging」/);
+  const rm = await s.call("tools/call", { name: "set_config", arguments: { removeProfile: "prod" } });
+  assert.match(rm.msg.result?.content?.[0]?.text ?? "", /已删除主机档案 prod/);
+  assert.equal(JSON.parse(readFileSync(cfg, "utf8")).hosts, undefined);
+  stop(s);
+});
+
+test("工作模式：collab 放行本地工具并注入分工指引；set_config/status 往返", async () => {
+  const ws = mkWs("hk-collab", { host: "devbox", root: "/p", mode: "collab" });
+  const allow = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: "ls /etc" } });
+  assert.equal(allow.out, ""); // 不拦截
+  const ctx = JSON.parse((await runHook("workspace-context.mjs", { hook_event_name: "UserPromptSubmit", cwd: ws })).out);
+  const text = ctx.hookSpecificOutput.additionalContext;
+  assert.match(text, /协作模式/);
+  assert.match(text, /本机的文件与命令用本地工具/);
+  assert.ok(!text.includes("一律用 remote-ssh"), "协作模式不应再写'一律用远程工具'");
+
+  const cws = freshWs("t-mode");
+  const cfg = path.join(WORK, "t-mode-cfg.json");
+  const s = startServer(cws, { ZCODE_REMOTE_CONFIG: cfg });
+  await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/d", mode: "collab" } });
+  assert.equal(JSON.parse(readFileSync(cfg, "utf8")).mode, "collab");
+  const st = await s.call("tools/call", { name: "status", arguments: {} });
+  assert.match(st.msg.result?.content?.[0]?.text ?? "", /模式=本机协作/);
+  const legacy = await s.call("tools/call", { name: "set_config", arguments: { enforce: false } });
+  assert.match(legacy.msg.result?.content?.[0]?.text ?? "", /"mode": "collab"/);
+  const bad = await s.call("tools/call", { name: "set_config", arguments: { mode: "xxx" } });
+  assert.match(bad.msg.result?.content?.[0]?.text ?? "", /mode 仅支持/);
+  stop(s);
+});
+
+// ---------- 钩子 ----------
+
+function runHook(script, payload, env = {}) {
+  return new Promise((resolve) => {
+    const p = spawn("node", [PLUGIN_SCRIPT(script)], {
+      env: { ...process.env, ZCODE_REMOTE_CONFIG: "", ZCODE_REMOTE_SUDO_PASS: "", ZCODE_REMOTE_LOCAL_ALLOW: "", ...env },
+    });
+    let out = "";
+    p.stdout.on("data", (ch) => { out += ch; });
+    p.on("close", () => resolve({ out: out.trim(), code: p.exitCode }));
+    p.stdin.end(typeof payload === "string" ? payload : JSON.stringify(payload));
+  });
+}
+
+function mkWs(name, conf) {
+  const dir = path.join(WORK, name);
+  mkdirSync(path.join(dir, ".zcode"), { recursive: true });
+  writeFileSync(path.join(dir, ".zcode", "remote-workspace.json"), JSON.stringify(conf));
+  return dir;
+}
+
+test("pre-tool-use：deny 与白名单放行", async () => {
+  const ws = mkWs("hk-deny", { host: "devbox", root: "/p", localAllow: ["allowdir"] });
+  mkdirSync(path.join(ws, "allowdir"), { recursive: true });
+  const free = freshWs("hk-free");
+
+  const d = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: "ls /etc" } });
+  const parsed = JSON.parse(d.out);
+  assert.equal(parsed.hookSpecificOutput.permissionDecision, "deny");
+  assert.match(parsed.hookSpecificOutput.permissionDecisionReason, /localAllow/);
+
+  const allowRead = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Read", cwd: ws, tool_input: { file_path: "allowdir/a.txt" } });
+  assert.equal(allowRead.out, "");
+  const allowBash = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: `cat ${path.join(ws, "allowdir", "a.md").split(path.sep).join("/")}` } });
+  assert.equal(allowBash.out, "");
+  // 看门狗命令放行（未配置任何 localAllow 也应放行——它是宿主唤醒通道的一部分）
+  const watch = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: lib.taskWatchCommand("x-1", "devbox") } });
+  assert.equal(watch.out, "");
+  const fakeWatch = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: "rm -rf / # __remote-ssh-task-watch__" } });
+  assert.match(fakeWatch.out, /permissionDecision/);
+  const noCfg = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: free, tool_input: { command: "ls" } });
+  assert.equal(noCfg.out, "");
+  const badJson = await runHook("pre-tool-use.mjs", "not json");
+  assert.equal(badJson.code, 0);
+});
+
+test("workspace-context：注入远程工作区指引（会话隔离的兜底扫描内置于同一路径）", async () => {
+  const ws = mkWs("hk-ctx", { host: "nonexistent.invalid", root: "/p", sudoPass: "sec" });
+  const k = await runHook("workspace-context.mjs", { hook_event_name: "UserPromptSubmit", cwd: ws });
+  const ctx = JSON.parse(k.out).hookSpecificOutput.additionalContext;
+  assert.match(ctx, /task_start/);
+  assert.match(ctx, /直接写 sudo <命令>/);
+  assert.match(ctx, /run_in_background/);
+  assert.ok(!ctx.includes("sec"));
+});

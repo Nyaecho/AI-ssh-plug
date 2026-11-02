@@ -1,0 +1,128 @@
+# remote-ssh 开发规范
+
+> 面向贡献者/维护者的协作与编码规范。架构与数据流见 [ARCHITECTURE](./ARCHITECTURE.md)。
+
+## 1. 环境与常用命令
+
+- 本地需要：Node.js ≥ 18（开发机建议 ≥ 20）、OpenSSH 客户端。**不需要 npm install**（零运行时依赖）。
+- 远程测试主机：任意 POSIX + sshd（可选；测试套件本身不依赖真实主机）。
+
+```bash
+npm run check   # 语法检查所有 .mjs + JSON 校验 + 版本一致性 + 工具定义/处理器对应
+npm test        # node --test test/（单元 + 集成，约 30s）
+```
+
+两者全绿才有资格提交变更。`tools/check.mjs` 是轻量门禁，测试是行为保障。
+
+## 2. 目录与职责边界
+
+```
+.zcode-plugin/plugin.json   插件清单（版本的唯一权威来源）
+.mcp.json / hooks/hooks.json / commands/   宿主注册声明（改动需谨慎核对 schema）
+lib/        领域逻辑：纯函数优先，可单测，禁止 import scripts/
+scripts/    进程入口：mcp-server（协议+处理器）、tool-defs（工具契约数据）、两个钩子
+test/       node:test 套件（unit 纯函数；integration 真实进程 spawn）
+tools/      开发辅助（check.mjs）
+docs/       架构与规范（本目录）
+```
+
+分层规则（评审第一准则）：
+
+- `scripts/` 只做编排：解析输入 → 调 lib → 组织输出。出现超过 ~5 行的"领域逻辑"就该下沉到 lib。
+- lib 内部依赖必须无环、只向更底层模块依赖（依赖图见 ARCHITECTURE §3）。
+- 新增远程 shell 命令**必须**先在 lib 写成纯函数构建器 + 单测，再由 scripts 调用。禁止在
+  scripts 里手拼命令字符串。
+
+## 3. 编码规范
+
+- **模块**：ESM（`.mjs`）、双引号、无分号风格跟随现有文件、2 空格缩进。
+- **命名**：文件 kebab-case；远程命令构建器 `xxxCommand()`；解析器 `parseXxx()`；布尔判断 `isXxx()`。
+- **注释**：模块头一句话职责；导出函数写"为什么/约束"，不写"做了什么"；中文注释允许并鼓励
+  （项目默认中文语境），面向模型的工具描述必须中文。
+- **错误处理**：
+  - 服务器内远程失败一律经 `fail(prefix, r)`（自动拼 stderr + `sshErrorHint` 解读）；
+  - 钩子一律 fail-open：`try/catch` 兜底 `process.exit(0)`；
+  - 面向 agent 的错误信息要给出**下一步动作**（"请重新 read"/"请用 task_start"），不只是描述失败。
+- **禁止**：`eval`/`new Function`、运行时 npm 依赖、在命令行字符串中拼接密码/机密、
+  绕过 `shQuote` 的动态 shell 拼接。
+- **超时**：任何 ssh 调用都要显式想清楚超时。工具处理器内默认 25s（宿主 ~30s 上限），
+  特殊路径（互传 300s、status 20s、钩子内 15s/连接 3s）需注释说明理由。
+
+## 4. 安全不变量（见 ARCHITECTURE §6，此处为检查清单）
+
+提交前自问：
+
+- [ ] sudo 密码没有出现在命令行/回执/status/钩子输出/日志的任何新路径上？
+- [ ] 拼进远程 shell 的动态值（id、路径、名字）过了 `shQuote` 或白名单正则？
+- [ ] 远程路径过 `resolveRemotePath`？本地路径过白名单判断？
+- [ ] 新钩子 fail-open？输出只含 schema 认可的键？
+- [ ] 新工具的失败路径不会留下半成品状态（对照 download 的"成功才落盘"）？
+
+## 5. 功能扩展 checklist
+
+### 5.1 新增 MCP 工具
+1. `scripts/tool-defs.mjs`：定义 name/description/inputSchema——**description 是教模型用对工具的主要渠道**，
+   写清楚：做什么、参数语义、超时行为、失败时该怎么办。
+2. `lib/` 中实现命令构建器（纯函数）+ 单测（含对抗样本：特殊字符、注入尝试、伪造标记）。
+3. `scripts/mcp-server.mjs`：`toolXxx()` 处理器（`requireActiveConfig` → 构建 → `sshRun` → `fail`/成功文案），
+   注册进 `handlers`。
+4. 集成测试：未配置、参数校验失败、主机不可达三条路径 + 成功路径（可 mock 则 mock）。
+5. 同步 README 工具表与（如影响行为）workspace-context 的指引文案。
+
+### 5.2 新增钩子
+1. `hooks/hooks.json` 注册（事件名必须是七种之一；matcher 是区分大小写的正则；timeout 单位是秒）。
+2. `scripts/` 新钩子脚本：stdin JSON → `resolveConfig` → 判定；**异常一律 exit 0**。
+3. 需要输出的场景核对严格 schema（PreToolUse 用 `hookSpecificOutput.permissionDecision`，
+   上下文注入用 `additionalContext`，Stop 用 `decision/block`——以后两者实测为准）。
+4. 测试：无配置静默、不可达 fail-open、正常判定三态。
+
+### 5.3 新增配置字段
+触碰点固定五处，缺一就是隐性 bug：`lib/config.mjs` 的 `mergeHostFields`（字段合并/清除/校验语义，
+**未提供时沿用旧值**，须配单测）→ `scripts/tool-defs.mjs` 的 set_config schema → `status` 摘要展示
+→ README 配置表 → 测试（落盘、清除、越界值）。
+
+## 6. 环境变量与诊断
+
+| 变量 | 作用 |
+| --- | --- |
+| `ZCODE_REMOTE_CONFIG` | 配置文件绝对路径（覆盖目录查找链） |
+| `ZCODE_REMOTE_SUDO_PASS` | sudo 密码（不落盘，优先于配置文件） |
+| `ZCODE_REMOTE_LOCAL_ALLOW` | 本地放行目录（`;` 分隔） |
+| `ZCODE_REMOTE_DEFAULT_PROFILE` | 把配置文件中的命名档案提升为默认主机 |
+| `ZCODE_REMOTE_PROMPT_DISABLED` | 禁用 sudo 密码弹窗 |
+| `ZCODE_REMOTE_PROMPT_DEBUG` | 弹窗进程诊断信息打到 stderr（不含密码） |
+
+**GUI 经验教训（弹窗排查实录）**：`windowsHide: true`（CREATE_NO_WINDOW）不挡系统消息框，
+但会让自定义 WinForms 窗体在部分环境**静默不可见**——消息循环正常、定时器照跑、窗口对象存在，
+唯独屏幕上没有。所以：本插件弹窗一律 `windowsHide: false` + `-WindowStyle Hidden`；
+"机制自检通过"≠"窗口可见"，排查 GUI 问题用编号对照实验 + 用户口头确认，不要相信进程级指标。
+
+## 7. 版本与发布流程
+
+- 语义化版本：功能 → minor，修复/内部重构 → patch。版本号写在三处且必须一致
+  （`npm run check` 会核对）：`.zcode-plugin/plugin.json`（权威）、`../marketplace.json` 条目、`package.json`。
+  `serverInfo` 运行时读清单，不用手改。
+- 发布（本地测试市场）：
+  1. 改源码 + 升版本 + `npm run check && npm test` 全绿；
+  2. 通知用户在 ZCode 中：插件市场 → 市场源 → **刷新该市场** → 个人 → 插件详情 → **更新**；
+  3. 源码改动不热更新——市场刷新只更新目录，安装副本要等"更新"动作。
+- 更新已装插件时保持市场名（`dev-zcode-pulgs`）与插件名不变，避免产生重复身份。
+
+## 8. 测试规范
+
+- 框架：node:test + node:assert/strict，无第三方依赖。
+- **单元**（`test/unit.test.mjs`）：命令构建器必须有对抗样本——引号/分号注入、伪造标记
+  （参考 `splitCksum` 的对抗用例）、兄弟路径前缀。
+- **集成**（`test/integration.test.mjs`）：真实 spawn 进程；主机不可达用 `nonexistent.invalid`
+  （DNS 快速失败）或 `10.255.255.1`（不可路由，用于并发验证）；测试工作区不得预置 `.zcode/` 配置
+  （会改变 `set_config` 的落点优先级——已知的坑）。
+- Windows 注意：子进程句柄释放有竞态，清理临时目录用延迟 + try/catch 兜底，失败不判测试失败。
+- 真实 SSH 链路（sudo 注入/互传/Stop 唤醒/并发冲突）无法在本套件覆盖，属于**用户实测项**，
+  发布说明中要保持"待实测"标注直到用户回报结果。
+
+## 9. 已知边界（改动前先读）
+
+- 宿主对单次工具调用 ~30s 超时、后台 Bash 任务结束时宿主会唤醒 agent（看门狗依赖此能力）——所有"等待/唤醒"设计围绕这两个事实。
+- 远程仅支持 POSIX 主机与 POSIX 登录 shell（fish/csh 会告警）。
+- 后台任务的主动唤醒依赖看门狗（本地 ssh + 宿主后台任务机制）；看门狗未启动时只有"下一次对话兜底注入"。
+- 单工作区单主机；互传是单次复制而非同步；Windows OpenSSH 无连接复用。
