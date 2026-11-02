@@ -4,19 +4,12 @@
 // SessionStart 额外抓取远程项目说明文件（AGENTS.md/CLAUDE.md/README）开头一并注入。
 // 未激活时静默。
 import {
-  fetchRemoteBriefing, formatTaskNotifications, isActive, localAllowRoots, readSudoPass,
-  resolveConfig, resolveMode, sshRun, taskNotifySweepCommand, taskOwnerKey,
+  FAST_CONNECT_TIMEOUT, fetchRemoteBriefing, formatTaskNotifications, isActive, localAllowRoots,
+  readStdin, readSudoPass, resolveConfig, resolveMode, sshRun, taskNotifySweepCommand, taskOwnerKey,
 } from "../lib/common.mjs";
 
-function readStdin() {
-  return new Promise((resolve) => {
-    let data = "";
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (c) => { data += c; });
-    process.stdin.on("end", () => resolve(data));
-    process.stdin.on("error", () => resolve(data));
-  });
-}
+// 兜底扫描的 ssh 预算：钩子内 15s（DEVELOPMENT §3）——失败静默，不影响主上下文注入
+const SWEEP_TIMEOUT_MS = 15000;
 
 try {
   const raw = await readStdin();
@@ -38,8 +31,8 @@ try {
   let notifyText = null;
   try {
     const sweep = await sshRun(config, taskNotifySweepCommand({ owner: taskOwnerKey(workspaceDir) }), {
-      timeoutMs: 15000,
-      connectTimeout: 3,
+      timeoutMs: SWEEP_TIMEOUT_MS,
+      connectTimeout: FAST_CONNECT_TIMEOUT,
     });
     if (!sweep.failed && sweep.code === 0) notifyText = formatTaskNotifications(sweep.stdout);
   } catch { /* 忽略 */ }

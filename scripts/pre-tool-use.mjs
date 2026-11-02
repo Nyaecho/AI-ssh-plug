@@ -3,7 +3,7 @@
 // 任何内部错误都放行（fail-open），避免把会话卡死。
 import {
   commandTouchesAllowRoot, isActive, isLocalAllowed, isLocalWatchCommand, localAllowRoots,
-  resolveConfig, resolveMode,
+  readStdin, resolveConfig, resolveMode,
 } from "../lib/common.mjs";
 
 const REMOTE_ALT = {
@@ -24,16 +24,6 @@ const PATH_FIELDS = {
   Glob: ["path"],
   Grep: ["path"],
 };
-
-function readStdin() {
-  return new Promise((resolve) => {
-    let data = "";
-    process.stdin.setEncoding("utf8");
-    process.stdin.on("data", (c) => { data += c; });
-    process.stdin.on("end", () => resolve(data));
-    process.stdin.on("error", () => resolve(data));
-  });
-}
 
 function isWhitelisted(config, workspaceDir, tool, input) {
   if (tool === "Bash") {

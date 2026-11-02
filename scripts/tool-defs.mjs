@@ -149,7 +149,7 @@ const RAW_TOOL_DEFINITIONS = [
       type: "object",
       properties: {
         id: { type: "string", description: "task_start 返回的任务 id" },
-        waitMs: { type: "number", description: "可选：最长等待毫秒数，1000-25000，默认 20000" },
+        waitMs: { type: "number", description: "可选：最长等待毫秒数，0-25000，默认 20000" },
         tail: { type: "number", description: "可选：返回日志尾部行数，默认 80" },
       },
       required: ["id"],

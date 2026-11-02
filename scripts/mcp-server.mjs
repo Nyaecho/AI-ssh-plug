@@ -5,14 +5,15 @@ import { createInterface } from "node:readline";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  CONFIG_BASENAME, MAX_RAW_BYTES, MAX_STREAM_BYTES, cacheSudoPass, catWithCksumCommand, cdPrefix,
-  chmodIfSecret, composeExec, configCandidates, dropCachedSudoPass, effectiveSudoConfig,
+  CONFIG_BASENAME, CONFLICT_EXIT_CODE, FAST_CONNECT_TIMEOUT, MAX_RAW_BYTES, MAX_STREAM_BYTES,
+  TASK_WAIT_MAX_SECONDS, cacheSudoPass, catWithCksumCommand, cdPrefix, chmodIfSecret, clamp,
+  commandProbe, composeExec, configCandidates, dropCachedSudoPass, effectiveSudoConfig,
   effectiveSudoPass, findFilesCommand, getFileCommand, globToRegex, isActive, isPromptSupported,
   makeTaskId, maskedHostSummary, mergeHostFields, parseTaskList, promptLocalPassword,
   putFileCommand, putFileIfUnchangedCommand, readSudoPass, remoteJoin, resolveConfig, resolveMode,
   resolveProfileConfig, resolveRemotePath, saveConfig, shouldPromptForSudo, shQuote, splitCksum,
   sshErrorHint, sshRun, substituteSudoPass, taskListCommand, taskLogsCommand, taskOwnerKey,
-  taskResultCommand, taskStartCommand, taskStopCommand, walkLocal, watchInstruction,
+  taskResultCommand, taskStartCommand, taskStopCommand, truncationNote, walkLocal, watchInstruction,
 } from "../lib/common.mjs";
 import { TOOL_DEFINITIONS as tools } from "./tool-defs.mjs";
 
@@ -54,14 +55,17 @@ function fail(prefix, r, config) {
 
 const inFlightPrompts = new Map();
 
+// sudo -n true 预检的 ssh 超时：免密探测要快，10s 足够判定；连接超时用快速失败基线
+const SUDO_PRECHECK_TIMEOUT_MS = 10000;
+
 // 命令含独立 sudo 且无可用密码时：先 sudo -n true 预检（免密可用/网络失败都不弹窗），
 // 确需密码再弹本地输入框并写入缓存；同一主机的并发调用共享同一次弹窗。
 async function ensureSudoPass(config, command) {
   if (effectiveSudoPass(config)) return;
   if (!shouldPromptForSudo({ config, command, supported: isPromptSupported() })) return;
   const check = await sshRun(config, `${cdPrefix(config)}command sudo -n true 2>/dev/null`, {
-    timeoutMs: 10000,
-    connectTimeout: 3,
+    timeoutMs: SUDO_PRECHECK_TIMEOUT_MS,
+    connectTimeout: FAST_CONNECT_TIMEOUT,
   });
   if (check.failed || check.code === 0) return;
   if (!inFlightPrompts.has(config.host)) {
@@ -132,7 +136,7 @@ async function toolRead(params) {
   let text = r.stdout;
   if (params.limit !== undefined) {
     const got = r.stdout === "" ? 0 : r.stdout.replace(/\n$/, "").split("\n").length;
-    if (got >= Math.floor(params.limit)) text += `\n\n[-- 已截断：显示 ${got} 行，可用 offset 翻页或增大 limit --]`;
+    if (got >= Math.floor(params.limit)) text += "\n\n" + truncationNote(`已截断：显示 ${got} 行，可用 offset 翻页或增大 limit`);
   }
   return { text, isError: false };
 }
@@ -176,7 +180,7 @@ async function toolEdit(params) {
     ? putFileIfUnchangedCommand(config, file, next, cksum)
     : putFileCommand(config, file, next);
   const w = await sshRun(config, put.command, { input: put.input });
-  if (w.code === 42) {
+  if (w.code === CONFLICT_EXIT_CODE) {
     throw new Error(`并发冲突：${file} 在读取后被其他会话/子代理修改，本次编辑未写入。请重新 read 最新内容后重试`);
   }
   if (w.failed || w.code !== 0) fail(`写回 ${file} 失败`, w, config);
@@ -204,7 +208,7 @@ async function toolGlob(params) {
   const shown = files.slice(0, cap);
   const text = shown.length === 0
     ? `未找到匹配 ${params.pattern} 的文件`
-    : shown.join("\n") + (files.length > cap ? `\n[-- 共 ${files.length} 个匹配，仅显示前 ${cap} 个 --]` : "");
+    : shown.join("\n") + (files.length > cap ? "\n" + truncationNote(`共 ${files.length} 个匹配，仅显示前 ${cap} 个`) : "");
   return { text, isError: false };
 }
 
@@ -215,7 +219,7 @@ async function toolGrep(params) {
   const include = typeof params.include === "string" && params.include !== "" ? params.include : null;
   const rgInclude = include ? ` -g ${shQuote(include)}` : "";
   const grepInclude = include ? ` --include=${shQuote(include)}` : "";
-  const cmd = "if command -v rg >/dev/null 2>&1; then " +
+  const cmd = "if " + commandProbe("rg") + "; then " +
     `rg --no-ignore --hidden -n --no-heading --color never -g '!node_modules/**' -g '!.git/**'${rgInclude} -e ${shQuote(params.pattern)} ${shQuote(base)} || [ $? -eq 1 ]; ` +
     "else " +
     `grep -rnE --color=never${grepInclude} -e ${shQuote(params.pattern)} ${shQuote(base)} || [ $? -eq 1 ]; ` +
@@ -228,7 +232,7 @@ async function toolGrep(params) {
   const lines = r.stdout.split("\n").filter((l) => l !== "");
   if (lines.length === 0) return { text: "无匹配结果", isError: false };
   const shown = lines.slice(0, max);
-  const text = shown.join("\n") + (lines.length > max ? `\n[-- 共 ${lines.length} 条匹配，仅显示前 ${max} 条，可增大 maxResults --]` : "");
+  const text = shown.join("\n") + (lines.length > max ? "\n" + truncationNote(`共 ${lines.length} 条匹配，仅显示前 ${max} 条，可增大 maxResults`) : "");
   return { text, isError: false };
 }
 
@@ -245,7 +249,7 @@ function statusProbeCommand(config) {
   const rootCheck = config.root
     ? ` && ([ -d ${shQuote(config.root)} ] && echo root:ok || echo root:MISSING)`
     : "";
-  return "echo __OK__ && pwd && uname -sm && (command -v rg >/dev/null 2>&1 && echo rg:yes || echo rg:no)" +
+  return "echo __OK__ && pwd && uname -sm && (" + commandProbe("rg") + " && echo rg:yes || echo rg:no)" +
     `${rootCheck} && printf 'login-shell:' && (ps -p $$ -o comm= 2>/dev/null || echo unknown)`;
 }
 
@@ -341,6 +345,11 @@ async function toolSetConfig(params) {
 
 // ---------- 文件互传（本机 ⇄ 远程） ----------
 
+// 互传的 ssh 超时：大文件需要远超默认 25s 的窗口（DEVELOPMENT §3：互传 300s）
+const TRANSFER_TIMEOUT_MS = 300000;
+// 递归下载的远程文件数上限：逐文件串行下载的调用预算随文件数线性膨胀，超限引导先压缩或分目录
+const DOWNLOAD_MAX_FILES = 1000;
+
 async function toolUpload(params) {
   const { config } = requireToolConfig(params);
   if (typeof params.localPath !== "string" || params.localPath.trim() === "") {
@@ -359,7 +368,7 @@ async function toolUpload(params) {
     let bytes = 0;
     for (const f of files) {
       const put = putFileCommand(config, remoteJoin(remoteTarget, f.rel), readFileSync(f.abs));
-      const r = await sshRun(config, put.command, { input: put.input, timeoutMs: 300000 });
+      const r = await sshRun(config, put.command, { input: put.input, timeoutMs: TRANSFER_TIMEOUT_MS });
       if (r.failed || r.code !== 0) fail(`上传 ${f.rel} 失败`, r, config);
       bytes += f.size;
     }
@@ -371,7 +380,7 @@ async function toolUpload(params) {
   }
   const content = readFileSync(localAbs);
   const put = putFileCommand(config, remoteTarget, content, { executable: params.executable === true });
-  const r = await sshRun(config, put.command, { input: put.input, timeoutMs: 300000 });
+  const r = await sshRun(config, put.command, { input: put.input, timeoutMs: TRANSFER_TIMEOUT_MS });
   if (r.failed || r.code !== 0) fail("上传失败", r, config);
   return { text: `已上传 ${localAbs} → ${remoteTarget}（${content.length} 字节${params.executable === true ? "，已 chmod +x" : ""}）`, isError: false };
 }
@@ -391,11 +400,11 @@ async function toolDownload(params) {
     const files = list.stdout.split("\n")
       .filter((l) => l !== "")
       .map((l) => (l.startsWith(prefix) ? l.slice(prefix.length) : l));
-    if (files.length > 1000) throw new Error(`远程目录文件数 ${files.length} 超过 1000 上限，请分目录拉取或先压缩`);
+    if (files.length > DOWNLOAD_MAX_FILES) throw new Error(`远程目录文件数 ${files.length} 超过 ${DOWNLOAD_MAX_FILES} 上限，请分目录拉取或先压缩`);
     let bytes = 0;
     for (const rel of files) {
       const get = getFileCommand(config, remoteJoin(remoteTarget, rel));
-      const r = await sshRun(config, get.command, { input: get.input, raw: true, timeoutMs: 300000 });
+      const r = await sshRun(config, get.command, { input: get.input, raw: true, timeoutMs: TRANSFER_TIMEOUT_MS });
       if (r.failed || r.code !== 0 || r.truncated) {
         fail(`下载 ${rel} 失败`, r.truncated && !r.stderr ? { code: r.code, stderr: "超过单文件大小上限" } : r, config);
       }
@@ -408,7 +417,7 @@ async function toolDownload(params) {
   }
 
   const get = getFileCommand(config, remoteTarget);
-  const r = await sshRun(config, get.command, { input: get.input, raw: true, timeoutMs: 300000 });
+  const r = await sshRun(config, get.command, { input: get.input, raw: true, timeoutMs: TRANSFER_TIMEOUT_MS });
   if (r.failed || r.code !== 0) {
     if (/is a directory/i.test(r.stderr)) {
       throw new Error(`${remoteTarget} 是远程目录；整目录下载请加 recursive: true`);
@@ -455,11 +464,15 @@ async function toolTaskStart(params) {
   };
 }
 
+// 任务结果轮询：ssh 预算 = 等待窗（≤ TASK_WAIT_MAX_SECONDS 秒，与 taskResultCommand 的秒制钳制同源）
+// + 回传缓冲（连接与日志尾部传输的余量）
+const TASK_RESULT_GRACE_MS = 10000;
+
 async function toolTaskResult(params) {
   const { config } = requireToolConfig(params);
-  const waitMs = Math.min(Math.max(params.waitMs ?? 20000, 0), 25000);
+  const waitMs = clamp(params.waitMs ?? 20000, 0, TASK_WAIT_MAX_SECONDS * 1000);
   const r = await sshRun(config, taskResultCommand(params.id, Math.round(waitMs / 1000), params.tail), {
-    timeoutMs: waitMs + 10000,
+    timeoutMs: waitMs + TASK_RESULT_GRACE_MS,
   });
   if (r.failed || r.code !== 0) fail(`获取任务结果失败`, r);
   return { text: `任务 ${params.id}：\n${r.stdout.trim()}`, isError: false };
