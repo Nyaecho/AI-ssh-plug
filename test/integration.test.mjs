@@ -128,6 +128,41 @@ test("错误路径：Windows 路径拒绝 / 未知工具 / 非法 JSON 后存活
   stop(s);
 });
 
+test("task_* 错误路径：task_stop/task_logs 非法任务 id 与 task_result 一致即拒", async () => {
+  const ws = freshWs("t-taskid");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-taskid.json") });
+  // 先激活配置：这两个工具先 requireToolConfig 再做 id 校验（scripts/mcp-server.mjs toolTaskStop/toolTaskLogs），
+  // 无激活配置时只会报"尚未配置远程工作区"
+  await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/tmp/p" } });
+  // 注入型 id（与 task_result 既有对抗样本同款）：id 会拼进远程 shell，必须被 assertTaskId 白名单拦下
+  const stopBad = await s.call("tools/call", { name: "task_stop", arguments: { id: 'x"; rm -rf /' } });
+  assert.match(stopBad.msg.result?.content?.[0]?.text ?? "", /非法任务 id/);
+  // 路径穿越型 id：SAFE_ID（lib/tasks.mjs:21）不允许 /，穿越 ~/.remote-ssh-tasks 的尝试同样拒绝
+  const logsBad = await s.call("tools/call", { name: "task_logs", arguments: { id: "../escape" } });
+  assert.match(logsBad.msg.result?.content?.[0]?.text ?? "", /非法任务 id/);
+  stop(s);
+});
+
+// 【先红后绿登记】已知 bug：toolTaskList()（scripts/mcp-server.mjs:475-476）函数签名无 params
+// 形参却调用 requireToolConfig(params)，ESM 严格模式下调用 task_list 必抛
+// ReferenceError: params is not defined，被 handleRequest 的 catch 转为 isError 文案返回。
+// 本测试钉的是修复后的正确行为：host 不可达时返回连接失败类错误（或正常列表），
+// 无论如何不得把内部 ReferenceError 暴露给模型。
+// 豁免登记：task_list ReferenceError 待第 3 棒修复后移除 skip 转正（红色输出原文存档于定型报告）。
+test("task_list：错误文案不得暴露内部 ReferenceError", { skip: "豁免登记：task_list ReferenceError 待第 3 棒修复后移除 skip 转正" }, async () => {
+  const ws = freshWs("t-tlist");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-tlist.json") });
+  try {
+    await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/tmp/p" } });
+    const list = await s.call("tools/call", { name: "task_list", arguments: {} });
+    const text = list.msg.result?.content?.[0]?.text ?? "";
+    assert.ok(!text.includes("params is not defined"), `不应暴露内部 ReferenceError，实际文案：${text}`);
+  } finally {
+    // 断言失败也要停掉服务器进程，否则挂住事件循环、套件无法退出
+    stop(s);
+  }
+});
+
 test("并发分发：慢 exec 挂起时 ping 秒回", async () => {
   const ws = freshWs("t-conc");
   const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-conc.json") });

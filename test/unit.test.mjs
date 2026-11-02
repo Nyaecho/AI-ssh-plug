@@ -80,6 +80,56 @@ test("本地白名单：相对/绝对、兄弟前缀不误放、内置可视化�
   assert.equal(lib.commandTouchesAllowRoot(cfg, ws, "ls /etc"), false);
 });
 
+test("本地白名单：ZCODE_REMOTE_LOCAL_ALLOW 环境变量与配置项的解析/合并（对抗样本）", () => {
+  const ws = path.join(os.tmpdir(), "rs-unit-envallow");
+  const absEnv = path.join(os.tmpdir(), "rs-unit-env-allow");
+  const saved = process.env.ZCODE_REMOTE_LOCAL_ALLOW;
+  try {
+    // 环境变量来源独立生效：分号分隔、逐段 trim、空段丢弃（lib/local-allow.mjs:11,16-17）
+    process.env.ZCODE_REMOTE_LOCAL_ALLOW = `${path.join(absEnv, "a")} ;;rel-allow;;`;
+    const roots = lib.localAllowRoots({ localAllow: ["cfg-allow"] }, ws);
+    // 合并语义而非覆盖：环境变量段在前、配置数组在后，两个来源同时生效（钉住当前实现顺序）
+    assert.equal(roots.length, 3);
+    assert.equal(roots[0], path.resolve(absEnv, "a"));
+    assert.equal(roots[1], path.resolve(ws, "rel-allow"));
+    assert.equal(roots[2], path.resolve(ws, "cfg-allow"));
+    assert.equal(lib.isLocalAllowed({ localAllow: ["cfg-allow"] }, ws, path.join(absEnv, "a", "x.txt")), true);
+    assert.equal(lib.isLocalAllowed({ localAllow: ["cfg-allow"] }, ws, path.join(ws, "rel-allow", "y.md")), true);
+    assert.equal(lib.isLocalAllowed({ localAllow: ["cfg-allow"] }, ws, path.join(ws, "cfg-allow", "z.txt")), true);
+    // 兄弟前缀不因环境变量误放行
+    assert.equal(lib.isLocalAllowed({}, ws, path.resolve(absEnv, "a") + "-other/x"), false);
+    // commandTouchesAllowRoot 同源走 localAllowRoots，同样吃到环境变量（命令文本按正斜杠写法命中）
+    assert.equal(lib.commandTouchesAllowRoot({}, ws, `ls ${absEnv.split(path.sep).join("/")}/a/f`), true);
+    // 对抗：分隔符混用（目录段反斜杠、根目录后接正斜杠）不命中——启发式是文档化的近似判断
+    assert.equal(lib.commandTouchesAllowRoot({}, ws, `ls ${absEnv}/a/f`), false);
+
+    // 对抗 1：环境变量置空/未设置 → 无环境变量来源（lib/local-allow.mjs:11 三元判断，"" 与未设置同义）
+    process.env.ZCODE_REMOTE_LOCAL_ALLOW = "";
+    assert.deepEqual(lib.localAllowRoots({ localAllow: ["only-cfg"] }, ws), [path.resolve(ws, "only-cfg")]);
+    delete process.env.ZCODE_REMOTE_LOCAL_ALLOW;
+    assert.deepEqual(lib.localAllowRoots({ localAllow: ["only-cfg"] }, ws), [path.resolve(ws, "only-cfg")]);
+
+    // 对抗 2：全是空白段的环境变量 → 过滤后为空，不影响配置项
+    process.env.ZCODE_REMOTE_LOCAL_ALLOW = ";; ; ;;";
+    assert.deepEqual(lib.localAllowRoots({ localAllow: ["cfg"] }, ws), [path.resolve(ws, "cfg")]);
+
+    // 对抗 3：配置项不是数组（误写成字符串）→ 整体忽略（lib/local-allow.mjs:12 的 Array.isArray 守卫）
+    delete process.env.ZCODE_REMOTE_LOCAL_ALLOW;
+    assert.deepEqual(lib.localAllowRoots({ localAllow: "not-an-array" }, ws), []);
+
+    // 对抗 4：配置数组中的非字符串/空白项被逐项过滤（lib/local-allow.mjs:16），合法项照常生效
+    process.env.ZCODE_REMOTE_LOCAL_ALLOW = "env-ok";
+    assert.deepEqual(
+      lib.localAllowRoots({ localAllow: [123, null, "  ", "cfg-ok"] }, ws),
+      [path.resolve(ws, "env-ok"), path.resolve(ws, "cfg-ok")],
+    );
+  } finally {
+    // 恢复环境，避免污染同进程内的其他用例
+    if (saved === undefined) delete process.env.ZCODE_REMOTE_LOCAL_ALLOW;
+    else process.env.ZCODE_REMOTE_LOCAL_ALLOW = saved;
+  }
+});
+
 test("walkLocal：跳过 .git 与 node_modules，rel 用 / 分隔", () => {
   const tree = path.join(os.tmpdir(), "rs-unit-tree");
   rmSync(tree, { recursive: true, force: true });
@@ -188,7 +238,8 @@ test("resolveConfig：ZCODE_REMOTE_DEFAULT_PROFILE 提升默认档案，缺档�
     host: "top", root: "/r",
     hosts: { prod: { host: "prod-h" } },
   }));
-  process.env.ZCODE_REMOTE_CONFIG = ""; // 走目录查找
+  // 清掉外部残留的环境变量指向，让查找链命中上面预置的工作区配置；
+  // lib/config.mjs 的 if (envPath) 对 "" 与未设置同义，无需也不应先置空再删除
   delete process.env.ZCODE_REMOTE_CONFIG;
   try {
     process.env.ZCODE_REMOTE_DEFAULT_PROFILE = "prod";
@@ -207,8 +258,11 @@ test("看门狗：命令结构与钩子放行判定", () => {
   assert.ok(cmd.includes("__remote-ssh-task-watch__"));
   assert.ok(!cmd.includes('"my host"'));                 // 主机名中的空白/引号被剔除
   assert.ok(cmd.includes(".remote-ssh-tasks/build-1"));
-  assert.ok(cmd.includes("run_in_background") || true);  // 指引文本在 watchInstruction
-  assert.ok(lib.watchInstruction("t-1", "h").includes("run_in_background"));
+  // 指引文本在 watchInstruction（lib/tasks.mjs:166）：原样内嵌看门狗命令（模型按"勿改写"照抄执行），
+  // 并含 run_in_background 用法——钉住内嵌关系，防止指引文案与实际命令漂移
+  const instr = lib.watchInstruction("t-1", "h");
+  assert.ok(instr.includes("run_in_background"));
+  assert.ok(instr.includes(lib.taskWatchCommand("t-1", "h")));
   // 放行判定：真看门狗过；伪造型命令拒
   assert.equal(lib.isLocalWatchCommand(cmd), true);
   assert.equal(lib.isLocalWatchCommand("rm -rf / # __remote-ssh-task-watch__"), false);
@@ -277,4 +331,42 @@ test("saveConfig：原子写且无临时文件残留", () => {
   lib.saveConfig(f, { host: "h" });
   assert.equal(JSON.parse(readFileSync(f, "utf8")).host, "h");
   assert.ok(!existsSync(f + ".1.tmp"));
+});
+
+test("sshErrorHint：四类提示逐一触发（含对抗样本），文案含下一步动作指引", () => {
+  // 1) sudo 密码错误/缺失（lib/ssh.mjs:116-117）→ 指引停止重试并改 NOPASSWD/sudoPass
+  const bad = lib.sshErrorHint("sudo: 3 incorrect password attempts");
+  assert.ok(bad.startsWith("[remote-ssh 提示]"));
+  assert.ok(bad.includes("密码错误或缺失"));
+  assert.ok(bad.includes("停止重试"));
+  assert.ok(bad.includes("NOPASSWD"));
+  assert.ok(lib.sshErrorHint("sudo: no password was provided").includes("密码错误或缺失"));
+  // 2) 无 tty（lib/ssh.mjs:118-119）→ 指引弹窗/sudoPass/NOPASSWD 三选一
+  const tty = lib.sshErrorHint("sudo: a terminal is required to read the password; either use the -S option to read from standard input or configure an askpass helper");
+  assert.ok(tty.includes("无注入来源"));
+  assert.ok(tty.includes("弹窗"));
+  assert.ok(tty.includes("NOPASSWD"));
+  assert.ok(lib.sshErrorHint("sudo: no tty present and no askpass program specified").includes("NOPASSWD"));
+  // 3) 主机指纹变化（lib/ssh.mjs:120-121）→ 指引 ssh-keygen -R
+  const hostkey = lib.sshErrorHint("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!");
+  assert.ok(hostkey.includes("ssh-keygen -R"));
+  assert.ok(lib.sshErrorHint("Host key verification failed.").includes("ssh-keygen -R"));
+  // 4) 权限不足（lib/ssh.mjs:122-123）→ 指引 sudo 提权/查属主
+  const denied = lib.sshErrorHint("cat: /etc/shadow: Permission denied");
+  assert.ok(denied.includes("用 sudo 提权"));
+  assert.ok(denied.includes("属主"));
+  // 大小写不敏感（正则 i 标志），且长 stderr 多行文本中可命中
+  assert.ok(lib.sshErrorHint("PERMISSION DENIED (publickey).").includes("sudo 提权"));
+  assert.ok(lib.sshErrorHint("ssh: connect to host x\nHost key verification failed.\n").includes("ssh-keygen -R"));
+  // 对抗样本：形近但不命中 / 无关报错 / 空输入 —— 一律返回空串，不误导模型盲目重试
+  assert.equal(lib.sshErrorHint("sudo: a password is required"), "");   // "a password is required" 非无 tty 三特征
+  assert.equal(lib.sshErrorHint("the host key has changed"), "");       // 只有完整指纹变化文案才命中
+  assert.equal(lib.sshErrorHint("incorrectpasswordattempts"), "");      // 缺空格不命中
+  assert.equal(lib.sshErrorHint("command not found: xyz"), "");
+  assert.equal(lib.sshErrorHint("Connection refused"), "");
+  assert.equal(lib.sshErrorHint(""), "");
+  assert.equal(lib.sshErrorHint(undefined), "");
+  // 表序优先级（当前实现按表序首中即返，lib/ssh.mjs:126-130）：sudo 密码错误优先于泛化的 Permission denied
+  const both = lib.sshErrorHint("sudo: 3 incorrect password attempts\nPermission denied");
+  assert.ok(both.includes("密码错误或缺失"));
 });
