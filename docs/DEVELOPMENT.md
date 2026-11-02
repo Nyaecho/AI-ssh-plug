@@ -126,3 +126,47 @@ docs/       架构与规范（本目录）
 - 远程仅支持 POSIX 主机与 POSIX 登录 shell（fish/csh 会告警）。
 - 后台任务的主动唤醒依赖看门狗（本地 ssh + 宿主后台任务机制）；看门狗未启动时只有"下一次对话兜底注入"。
 - 单工作区单主机；互传是单次复制而非同步；Windows OpenSSH 无连接复用。
+
+## 10. 文档同步
+
+代码与文档的失真是本插件真实发生过的事故类别（0.12.1 一次清偿 4 处判例）。核对纪律如下，
+每条都是判定式的：改动命中下列任一情形，就必须在同一提交内完成对账，不存在"尽量/适当"。
+
+判例（失真形态 → 教训）：
+
+1. **README「组件清单」漏文件**：lib/prompt.mjs、scripts/tool-defs.mjs 自基线起就存在却未列入；
+   lib/format.mjs、lib/stdin.mjs、lib/probe.mjs、lib/log.mjs 重构新增后清单也没跟上。
+   教训：增删 lib/scripts 文件时，同一提交内对账 README「组件清单」与 ARCHITECTURE §3 依赖图。
+2. **commands/help.md 工具清单过时 + 废弃字段指导**：只列 8/16 个工具；"恢复本地模式"仍教
+   把配置中 enforce 设为 false，而 enforce 已降级为兼容别名（现用字段是 mode）。
+   教训：改工具集时同步 help.md 工具清单；改配置字段语义时同步全部 commands/ 指导文案。
+3. **README 拦截范围表述漂移**：hooks.json 的 matcher 已含 ApplyPatch，README 两处拦截枚举未列。
+   教训：改 matcher 时同步 README 拦截范围枚举（白名单放行集合另以 pre-tool-use.mjs 的
+   PATH_FIELDS 为准，两者不是同一个集合）。
+4. **tool-defs waitMs 描述与实现漂移**：描述文本曾写 1000-25000，实现实为 0-25000 钳制
+   （文本已在重构中勘误）。教训：改数值钳制/默认值时同步 tool-defs 描述文本（人工耦合点登记见 §11）。
+
+提交前 checklist（逐条判定，命中即必须做）：
+
+- [ ] 增删/改名 `lib/`、`scripts/` 文件 → 同一提交对账 README「组件清单」与 ARCHITECTURE §3 依赖图
+      （新增模块写明依赖边，以各文件顶部 import 语句实证）。
+- [ ] 增删/改名 MCP 工具（`scripts/tool-defs.mjs`）→ 同步 commands/help.md 工具清单与 README 工具表述；
+      `npm run check` 的"工具定义/处理器对应"项必须过。
+- [ ] 改 `hooks/hooks.json` 的 matcher → 同步 README 拦截范围枚举（工作原理图、工作模式节）。
+- [ ] 改配置字段语义或废弃字段 → 同步 README 配置表与 commands/*.md 指导文案；指导性文字不得再以
+      废弃字段为现用口径（兼容别名说明除外）。
+- [ ] 改数值参数的钳制区间/默认值 → 同步 tool-defs.mjs 描述文本（登记见 §11）。
+
+## 11. 已知偏差登记（现状记录，非规范，未解决）
+
+本节只登记现状，不构成新规范，也不暗示已解决；是否收敛属待用户决策项。
+
+- **错误通道三形态并存**（0.12.1 时点事实调查结论，未统一）：
+  1. `toolExec`：远程失败/超时时 `throw` 自组文案（含失败前已收到的部分 stdout 与超时指引），不经 `fail()`；
+  2. `toolStatus`：连接失败时 `return { isError: true }`（不 throw）；
+  3. 其余工具：`fail(prefix, r)` 统一 `throw`（拼 stderr + `sshErrorHint`）。
+  三形态对 agent 的可见行为各异；统一需扩 `fail()` 签名（携带部分输出等额外信息）或改各处文案——待用户决策。
+- **tool-defs waitMs 描述文本与实现的人工耦合**：tool-defs.mjs 中 task_result 的"0-25000，默认 20000"
+  是纯文本，与 `lib/tasks.mjs` 的 `TASK_WAIT_MAX_SECONDS = 25`（构建器内秒制钳制）及 mcp-server.mjs 的
+  `clamp(params.waitMs ?? 20000, 0, TASK_WAIT_MAX_SECONDS * 1000)`（毫秒钳制 + 默认值）之间没有一致性机制，
+  靠人工对账；任一侧单独改动即漂移（判例见 §10 判例 4）。

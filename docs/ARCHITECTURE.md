@@ -48,13 +48,17 @@
 ```
 common.mjs ── 桶导出（外部唯一入口，防内部路径耦合）
  ├── config.mjs      配置发现/解析/档案合并/原子保存 + sudo 密码来源（依赖：仅 node 内置）
- ├── ssh.mjs         唯一的 ssh 执行器 + 错误解读 sshErrorHint   （依赖：仅 node 内置）
+ ├── format.mjs      截断标记/数值区间钳制等共享纯函数             （依赖：无 import）
+ ├── ssh.mjs         唯一的 ssh 执行器 + 错误解读 sshErrorHint   （→ format）
  ├── remote-fs.mjs   远程路径/引用/文件原语(put/get/find)/简报/并发指纹 （→ config, ssh）
  ├── sudo.mjs        exec 的 sudo 前奏 + {{SUDO_PASS}} 占位符     （→ config, remote-fs）
  ├── local-allow.mjs 本地白名单（localAllow/内置可视化目录）      （依赖：仅 node:path）
  ├── transfer.mjs    本地目录递归枚举 walkLocal                  （依赖：仅 node 内置）
- ├── prompt.mjs      sudo 密码本机弹窗（WinForms→CredUI 兜底）   （依赖：仅 node 内置）
- └── tasks.mjs       后台任务命令构建/通知扫描/看门狗与放行判定   （→ remote-fs）
+ ├── prompt.mjs      sudo 密码本机弹窗（WinForms→CredUI 兜底）   （→ config, ssh, log）
+ ├── probe.mjs       status 探针命令构建与输出解析               （→ remote-fs）
+ ├── log.mjs         进程级诊断日志（统一 [remote-ssh] stderr 外壳）（依赖：无 import）
+ ├── stdin.mjs       钩子进程 stdin 读取（fail-open）             （依赖：无 import）
+ └── tasks.mjs       后台任务命令构建/通知扫描/看门狗与放行判定   （→ remote-fs, ssh, format）
 ```
 
 规则：**依赖必须无环、只能指向上层（更底层）模块**；`scripts/` 只 import `lib/common.mjs`

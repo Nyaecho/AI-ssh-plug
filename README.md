@@ -10,7 +10,7 @@
 ```
 ZCode（本地）
  ├── remote-ssh MCP 服务器 ──系统 ssh 客户端──► 远程主机 sshd ──► 项目文件 / 命令
- └── PreToolUse 钩子：拦截本地 Bash/Read/Write/Edit/Glob/Grep，deny 并提示改用远程工具
+ └── PreToolUse 钩子：拦截本地 Bash/Read/Write/Edit/ApplyPatch/Glob/Grep，deny 并提示改用远程工具
 ```
 
 - **MCP 服务器**（零 npm 依赖，Node 编写，包装系统 `ssh`）提供远程工具：
@@ -18,7 +18,7 @@ ZCode（本地）
   `glob`（=Glob）、`grep`（=Grep，优先 rg、回退 grep -rnE）、`list`（ls -la）、
   `upload`/`download`（本机⇄远程互传）、
   `status`（配置 + 连接测试）、`set_config`（写配置）。
-- **钩子**：`PreToolUse` 在 `enforce=true` 时 deny 本地文件/命令工具（deny 理由里给出对应远程工具名）；
+- **钩子**：`PreToolUse` 在远程专用模式（`mode: "remote"`）时 deny 本地文件/命令工具（deny 理由里给出对应远程工具名）；
   `SessionStart` / `UserPromptSubmit` 注入远程工作区上下文，让模型从一开始就走远程工具。
 - 未配置 host 时插件完全静默（钩子直接放行，MCP 工具报"未配置"），不影响本地工作区。
 
@@ -52,7 +52,7 @@ ZCode（本地）
 {
   "host": "devbox",
   "root": "/home/ubuntu/myproject",
-  "enforce": true
+  "mode": "remote"
 }
 ```
 
@@ -227,7 +227,7 @@ CI 任务选不同默认；档案名不存在时忽略该变量。sudo 弹窗缓
 
 ## 工作模式（远程专用 ⇄ 本机协作）
 
-- **`mode: "remote"`（默认）**：本地 Bash/Read/Write/Edit/Glob/Grep 被拦截并引导到远程工具，
+- **`mode: "remote"`（默认）**：本地 Bash/Read/Write/Edit/ApplyPatch/Glob/Grep 被拦截并引导到远程工具，
   本地只跑 ZCode——适合"本地零环境"的初衷；`localAllow` 白名单仍是此模式下的定向逃生口。
 - **`mode: "collab"`**：既操控远程也操控本机。本地工具全部放行（不再拦截），
   常驻注入改为**分工指引**：远程项目用 remote-ssh 工具（远程 POSIX 路径），
@@ -237,7 +237,7 @@ CI 任务选不同默认；档案名不存在时忽略该变量。sudo 弹窗缓
 
 ## 暂停 / 恢复远程模式
 
-- 暂停：直接对 ZCode 说"暂停远程模式"，模型会调 `set_config` 把 `enforce` 设为 `false`；
+- 暂停：直接对 ZCode 说"暂停远程模式"，模型会调 `set_config` 把 `mode` 设为 `collab`；
 - 恢复：说"恢复远程模式"；
 - 彻底关闭：删除配置文件，或在 设置 → 插件 中禁用本插件。
 
@@ -282,12 +282,18 @@ npm test        # 单元 + 集成测试（不依赖真实 ssh 主机）
 lib/common.mjs              共享库入口（按领域拆分的桶导出）
 lib/config.mjs              配置发现/保存 + sudo 密码来源
 lib/ssh.mjs                 ssh 执行器（文本/raw、pty、stdin 注入、错误解读）
+lib/format.mjs              共享格式化纯函数（截断标记、数值区间钳制）
 lib/remote-fs.mjs           远程路径与文件原语（put/get/find/briefing、glob）
 lib/sudo.mjs                exec 的 sudo 前奏与 {{SUDO_PASS}} 占位符
 lib/local-allow.mjs         本地白名单（localAllow / 内置可视化目录）
 lib/transfer.mjs            本地目录递归枚举（walkLocal）
 lib/tasks.mjs               远程后台任务（task_start/list/logs/result/stop + 完成通知扫描/格式化）
+lib/prompt.mjs              sudo 密码本机弹窗（Windows 掩码输入）+ 弹窗密码缓存与有效密码解析
+lib/probe.mjs               status 主机探测（探针命令构建与输出解析）
+lib/log.mjs                 进程级诊断日志（统一 [remote-ssh] stderr 外壳）
+lib/stdin.mjs               钩子进程 stdin 读取（两钩子共用，fail-open）
 scripts/mcp-server.mjs      MCP 服务器（stdio JSON-RPC，零依赖，并发分发）
+scripts/tool-defs.mjs       MCP 工具契约数据（名称/描述/Schema，纯数据无逻辑）
 scripts/pre-tool-use.mjs    PreToolUse 拦截钩子（白名单/看门狗放行，fail-open）
 scripts/workspace-context.mjs SessionStart/UserPromptSubmit 上下文注入 + 远程项目简报 + 未读通知兜底（按工作区隔离）
 hooks/hooks.json            钩子注册
