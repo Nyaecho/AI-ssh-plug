@@ -170,3 +170,10 @@ docs/       架构与规范（本目录）
   是纯文本，与 `lib/tasks.mjs` 的 `TASK_WAIT_MAX_SECONDS = 25`（构建器内秒制钳制）及 mcp-server.mjs 的
   `clamp(params.waitMs ?? 20000, 0, TASK_WAIT_MAX_SECONDS * 1000)`（毫秒钳制 + 默认值）之间没有一致性机制，
   靠人工对账；任一侧单独改动即漂移（判例见 §10 判例 4）。
+- **task_start 换 id 重试路径无集成验证**（scripts/mcp-server.mjs:429-439）：撞 id（远程排他 mkdir 回显
+  E_EXISTS 哨兵）后 3 次换 id 重试的消费端循环无集成测试——构建器侧已有单测（哨兵产物 unit.test.mjs:147、
+  id 熵 :157），重试/耗尽分支本身未被覆盖，因撞 id 需真实主机并行提交才能构造。
+  触发条件：有真实 ssh 主机时补集成验证。
+- **两处文件头注释仍用旧词"enforce"**（scripts/pre-tool-use.mjs:1、lib/local-allow.mjs:1）：实际判定为
+  `resolveMode(config) === "remote"`（pre-tool-use.mjs:49），enforce 已是废弃兼容别名——属状态描述过时、
+  非行为缺陷。触发条件：未来代码批次触碰这两个文件时顺带勘误注释。
