@@ -152,10 +152,10 @@ test("task_* 错误路径：task_stop/task_logs 非法任务 id 与 task_result 
 // ReferenceError: params is not defined，被 handleRequest 的 catch 转为 isError 文案返回。
 // 本测试钉的是修复后的正确行为：host 不可达时返回连接失败类错误（或正常列表），
 // 无论如何不得把内部 ReferenceError 暴露给模型。
-// 豁免登记：task_list ReferenceError 待第 3 棒修复后移除 skip 转正。
 // 先红证据（基线 eca4a9e 实测，无 skip 版本跑出）：工具返回文案恰为 "params is not defined"——
 //   AssertionError [ERR_ASSERTION]: 不应暴露内部 ReferenceError，实际文案：params is not defined
-test("task_list：错误文案不得暴露内部 ReferenceError", { skip: "豁免登记：task_list ReferenceError 待第 3 棒修复后移除 skip 转正" }, async () => {
+// 第 3 棒已清偿：toolTaskList 补 params 形参（与 toolTaskLogs/toolTaskStop 同构），本测试转绿。
+test("task_list：错误文案不得暴露内部 ReferenceError", async () => {
   const ws = freshWs("t-tlist");
   const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-tlist.json") });
   try {

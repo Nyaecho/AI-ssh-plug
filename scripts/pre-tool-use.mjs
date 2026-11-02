@@ -3,7 +3,7 @@
 // 任何内部错误都放行（fail-open），避免把会话卡死。
 import {
   commandTouchesAllowRoot, isActive, isLocalAllowed, isLocalWatchCommand, localAllowRoots,
-  readStdin, resolveConfig, resolveMode,
+  logDiag, readStdin, resolveConfig, resolveMode,
 } from "../lib/common.mjs";
 
 const REMOTE_ALT = {
@@ -69,6 +69,7 @@ try {
   }));
   process.exit(0);
 } catch (err) {
-  console.error("[remote-ssh] pre-tool-use 钩子异常（放行）：", err);
+  // 异常日志走统一外壳 logDiag（lib/log.mjs）：实参形态与原 console.error 一致，stderr 逐字相同
+  logDiag("pre-tool-use 钩子异常（放行）：", err);
   process.exit(0);
 }

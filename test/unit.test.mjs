@@ -370,3 +370,125 @@ test("sshErrorHint：四类提示逐一触发（含对抗样本），文案含�
   const both = lib.sshErrorHint("sudo: 3 incorrect password attempts\nPermission denied");
   assert.ok(both.includes("密码错误或缺失"));
 });
+
+// ---------- 棒3 下沉构建器/解析器（原 mcp-server 内联逻辑，期望值即原内联产物，逐字钉住） ----------
+
+test("readTextCommand：无分页 cat、offset/limit 分页、边界钳制与引号转义", () => {
+  // 无分页（含显式 undefined 键）等价 cat——read 工具的既有产物，被截断提示行数统计消费
+  assert.equal(lib.readTextCommand("/r/a.txt"), "cat -- '/r/a.txt'");
+  assert.equal(lib.readTextCommand("/r/a.txt", {}), "cat -- '/r/a.txt'");
+  assert.equal(lib.readTextCommand("/r/a.txt", { offset: undefined, limit: undefined }), "cat -- '/r/a.txt'");
+  // 分页：limit 单独给时 offset 缺省归 1（Math.max(1, Math.floor(offset ?? 1)) 的钳制语义）
+  assert.equal(lib.readTextCommand("/r/a.txt", { offset: 5 }), "tail -n +5 -- '/r/a.txt'");
+  assert.equal(lib.readTextCommand("/r/a.txt", { limit: 10 }), "tail -n +1 -- '/r/a.txt' | head -n 10");
+  assert.equal(lib.readTextCommand("/r/a.txt", { offset: 3, limit: 5 }), "tail -n +3 -- '/r/a.txt' | head -n 5");
+  // 边界：0/负数钳到 1、小数向下取整——拼进命令字符串的数值必须可逐字推理
+  assert.equal(lib.readTextCommand("/r/a", { offset: 0 }), "tail -n +1 -- '/r/a'");
+  assert.equal(lib.readTextCommand("/r/a", { offset: -3, limit: 0 }), "tail -n +1 -- '/r/a' | head -n 1");
+  assert.equal(lib.readTextCommand("/r/a", { offset: 2.9, limit: 7.7 }), "tail -n +2 -- '/r/a' | head -n 7");
+  // 对抗：文件名含单引号，shQuote 的 '\'' 转义必须原样进产物
+  assert.equal(lib.readTextCommand("/r/it's.txt", { offset: 1 }), "tail -n +1 -- '/r/it'\\''s.txt'");
+});
+
+test("grepCommand：rg 优先/grep 回退双分支、include 注入与注入对抗", () => {
+  // rg 分支全串钉住：include 走 -g、else 分支走 --include、两分支各带 || [ $? -eq 1 ]（把"无匹配"洗成成功）
+  assert.equal(
+    lib.grepCommand("foo", "/r", "*.ts"),
+    "if command -v rg >/dev/null 2>&1; then " +
+      "rg --no-ignore --hidden -n --no-heading --color never -g '!node_modules/**' -g '!.git/**' -g '*.ts' -e 'foo' '/r' || [ $? -eq 1 ]; " +
+      "else " +
+      "grep -rnE --color=never --include='*.ts' -e 'foo' '/r' || [ $? -eq 1 ]; fi",
+  );
+  // include 缺省（undefined/null/空串同义）：两个过滤段整体缺席，base "." 照常经 shQuote
+  assert.equal(
+    lib.grepCommand("foo", ".", undefined),
+    "if command -v rg >/dev/null 2>&1; then " +
+      "rg --no-ignore --hidden -n --no-heading --color never -g '!node_modules/**' -g '!.git/**' -e 'foo' '.' || [ $? -eq 1 ]; " +
+      "else " +
+      "grep -rnE --color=never -e 'foo' '.' || [ $? -eq 1 ]; fi",
+  );
+  // 对抗：pattern 含单引号+分号（注入尝试）——经 shQuote 整体转义，剪枝段不因 include 缺席而丢失
+  const inj = lib.grepCommand("a'b;c", "/r x", "");
+  assert.ok(inj.includes("-e 'a'\\''b;c' '/r x'"), "注入样本必须整体经 shQuote 转义");
+  assert.ok(inj.includes("-g '!node_modules/**' -g '!.git/**'"), "固定剪枝段不受 include 影响");
+  assert.ok(!inj.includes("--include="), "include 为空串不得产生过滤段");
+  // 对抗：空 pattern 合法（rg/grep 接受空模式），-e '' 原样透传不崩溃
+  assert.ok(lib.grepCommand("", "/r", null).includes("-e '' '/r'"));
+});
+
+test("parseGlobMatches：前缀剥离、glob 过滤、排序稳定与畸形输出对抗", () => {
+  // 绝对 base：剥前缀；**/ 跨层级；空行剔除；字典序稳定输出
+  assert.deepEqual(lib.parseGlobMatches("/r/a.ts\n/r/b/c.ts\n/r/x.ts\n", "**/*.ts", "/r"), ["a.ts", "b/c.ts", "x.ts"]);
+  // base="."：改剥 "./" 前缀
+  assert.deepEqual(lib.parseGlobMatches("./a.ts\n./b/c.ts\n", "**/*.ts", "."), ["a.ts", "b/c.ts"]);
+  // 过滤：*.ts 不匹配子目录（globToRegex 的 [^/]* 语义）
+  assert.deepEqual(lib.parseGlobMatches("./a.ts\n./b/c.ts\n", "*.ts", "."), ["a.ts"]);
+  // ? 匹配单字符但不含 /："a/c" 不被 a?c 命中
+  assert.deepEqual(lib.parseGlobMatches("/r/abc\n/r/a/c\n", "a?c", "/r"), ["abc"]);
+  // 畸形/空输入：空串与纯空行 → 空数组，不抛错
+  assert.deepEqual(lib.parseGlobMatches("", "**/*.ts", "/r"), []);
+  assert.deepEqual(lib.parseGlobMatches("\n\n\n", "*.ts", "/r"), []);
+  // base 尾随斜杠折叠：/r// 与 /r/ 同剥（replace(/\/+$/,"") 后补一个 /）
+  assert.deepEqual(lib.parseGlobMatches("/r/a.ts", "*.ts", "/r//"), ["a.ts"]);
+  // 对抗：.git/node_modules 不在解析端二次剪枝——剪枝是 findFilesCommand 的远程职责，两端职责不重复
+  assert.deepEqual(lib.parseGlobMatches("/r/node_modules/x.ts\n/r/.git/y.ts\n", "**/*.ts", "/r"), [".git/y.ts", "node_modules/x.ts"]);
+});
+
+test("statusProbeCommand/parseStatusWarnings：探针两端同源、config 变体与缺字段对抗", () => {
+  // root 已配置：附 root 存在性探测段（全串钉住，产物与 parseStatusWarnings 的解析约定同源）
+  assert.equal(
+    lib.statusProbeCommand({ host: "h", root: "/r" }),
+    "echo __OK__ && pwd && uname -sm && (command -v rg >/dev/null 2>&1 && echo rg:yes || echo rg:no)" +
+      " && ([ -d '/r' ] && echo root:ok || echo root:MISSING)" +
+      " && printf 'login-shell:' && (ps -p $$ -o comm= 2>/dev/null || echo unknown)",
+  );
+  // root 未配置/空串：root 探测段整体缺席
+  assert.equal(
+    lib.statusProbeCommand({ host: "h" }),
+    "echo __OK__ && pwd && uname -sm && (command -v rg >/dev/null 2>&1 && echo rg:yes || echo rg:no)" +
+      " && printf 'login-shell:' && (ps -p $$ -o comm= 2>/dev/null || echo unknown)",
+  );
+  assert.ok(!lib.statusProbeCommand({ host: "h", root: "" }).includes("root:"));
+  // 对抗：root 含单引号经 shQuote 转义
+  assert.ok(lib.statusProbeCommand({ host: "h", root: "/r o't" }).includes("[ -d '/r o'\\''t' ]"));
+  // 解析端：root:MISSING 与非 POSIX shell 双警告齐发（警告文案逐字钉住——是 agent 的下一步指引）
+  assert.deepEqual(
+    lib.parseStatusWarnings({ host: "h", root: "/r" }, "echo __OK__\n/home/me\nLinux x86_64\nrg:yes\nroot:MISSING\nlogin-shell:fish"),
+    [
+      "root 目录 /r 在远程不存在，exec 的 cd 会失败——请用 set_config 修正 root",
+      "远程登录 shell 是 fish（非 POSIX）。本插件假定 POSIX shell，功能可能全部异常——建议把该用户登录 shell 改为 bash/sh",
+    ],
+  );
+  // 对抗：探针输出为空/缺 login-shell 字段/zsh 正常——零误报
+  assert.deepEqual(lib.parseStatusWarnings({ host: "h", root: "/r" }, ""), []);
+  assert.deepEqual(lib.parseStatusWarnings({ host: "h", root: "/r" }, "echo __OK__\nlogin-shell:zsh\nroot:ok"), []);
+  // 对抗：root 未配置时，即使输出带 root:MISSING 哨兵也不误报（该哨兵只会在配了 root 的探针里出现）
+  assert.deepEqual(lib.parseStatusWarnings({ host: "h" }, "root:MISSING\nlogin-shell:bash"), []);
+  // 非 POSIX 家族大小写不敏感命中（csh/tcsh/nu 变体）
+  assert.equal(lib.parseStatusWarnings({ host: "h" }, "login-shell:NU").length, 1);
+  assert.equal(lib.parseStatusWarnings({ host: "h" }, "login-shell:TCSH").length, 1);
+});
+
+test("applyEditReplacement：首处/全替换、$ 模式语义、唯一性与空 old_string 对抗", () => {
+  // 单处替换：count=1 与产物
+  assert.deepEqual(lib.applyEditReplacement("hello world", "world", "there", { file: "/r/f" }), { count: 1, next: "hello there" });
+  // 多处且未 replace_all：整条报错文案钉住（是给 agent 的下一步动作：加长 old_string 或 replace_all）
+  assert.throws(
+    () => lib.applyEditReplacement("aXbXc", "X", "Y", { file: "/r/f" }),
+    (e) => e.message === "old_string 在 /r/f 中出现 2 处，不唯一。请提供更长、唯一的 old_string，或设 replace_all: true",
+  );
+  // replace_all：全部替换且 count 为总次数
+  assert.deepEqual(lib.applyEditReplacement("aXbXcX", "X", "Y", { replaceAll: true, file: "/r/f" }), { count: 3, next: "aYbYcY" });
+  // 未找到：整条报错文案钉住（指引先 read）
+  assert.throws(
+    () => lib.applyEditReplacement("abc", "nope", "Y", { file: "/r/f" }),
+    (e) => e.message === "old_string 在 /r/f 中未找到。请先用 read 查看精确内容（注意空白与缩进）",
+  );
+  // replace 路径保留 String.replace 的 $ 模式语义（$&=整个匹配、$`=匹配前文）——原内联实现的行为面
+  assert.deepEqual(lib.applyEditReplacement("abc", "b", "[$&|$`]", { file: "/r/f" }), { count: 1, next: "a[b|a]c" });
+  // replace_all 走 split/join：$ 模式不展开——两条代码路径语义不同，钉住差异防"顺手统一"
+  assert.deepEqual(lib.applyEditReplacement("abc", "b", "[$&]", { replaceAll: true, file: "/r/f" }), { count: 1, next: "a[$&]c" });
+  // 对抗：old_string 为空串不崩溃——split 空切分计 1 处、replace 在串首插入（原行为透传）
+  assert.deepEqual(lib.applyEditReplacement("ab", "", "X", { file: "/r/f" }), { count: 1, next: "Xab" });
+  assert.deepEqual(lib.applyEditReplacement("ab", "", "X", { replaceAll: true, file: "/r/f" }), { count: 1, next: "aXb" });
+});

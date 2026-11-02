@@ -6,14 +6,16 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   CONFIG_BASENAME, CONFLICT_EXIT_CODE, FAST_CONNECT_TIMEOUT, MAX_RAW_BYTES, MAX_STREAM_BYTES,
-  TASK_WAIT_MAX_SECONDS, cacheSudoPass, catWithCksumCommand, cdPrefix, chmodIfSecret, clamp,
-  commandProbe, composeExec, configCandidates, dropCachedSudoPass, effectiveSudoConfig,
-  effectiveSudoPass, findFilesCommand, getFileCommand, globToRegex, isActive, isPromptSupported,
-  makeTaskId, maskedHostSummary, mergeHostFields, parseTaskList, promptLocalPassword,
-  putFileCommand, putFileIfUnchangedCommand, readSudoPass, remoteJoin, resolveConfig, resolveMode,
-  resolveProfileConfig, resolveRemotePath, saveConfig, shouldPromptForSudo, shQuote, splitCksum,
-  sshErrorHint, sshRun, substituteSudoPass, taskListCommand, taskLogsCommand, taskOwnerKey,
-  taskResultCommand, taskStartCommand, taskStopCommand, truncationNote, walkLocal, watchInstruction,
+  TASK_ID_CONFLICT_MARK, TASK_WAIT_MAX_SECONDS, applyEditReplacement, cacheSudoPass,
+  catWithCksumCommand, cdPrefix, chmodIfSecret, clamp, composeExec, configCandidates,
+  dropCachedSudoPass, effectiveSudoConfig, effectiveSudoPass, findFilesCommand, getFileCommand,
+  grepCommand, isActive, isPromptSupported, logDiag, makeTaskId, maskedHostSummary,
+  mergeHostFields, parseGlobMatches, parseStatusWarnings, parseTaskList, promptLocalPassword,
+  putFileCommand, putFileIfUnchangedCommand, readSudoPass, readTextCommand, remoteJoin,
+  resolveConfig, resolveMode, resolveProfileConfig, resolveRemotePath, saveConfig,
+  shouldPromptForSudo, shQuote, splitCksum, sshErrorHint, sshRun, statusProbeCommand,
+  substituteSudoPass, taskListCommand, taskLogsCommand, taskOwnerKey, taskResultCommand,
+  taskStartCommand, taskStopCommand, truncationNote, walkLocal, watchInstruction,
 } from "../lib/common.mjs";
 import { TOOL_DEFINITIONS as tools } from "./tool-defs.mjs";
 
@@ -119,16 +121,7 @@ async function toolExec(params) {
 async function toolRead(params) {
   const { config } = requireToolConfig(params);
   const file = resolveRemotePath(config, params.path);
-  const q = shQuote(file);
-  let cmd;
-  if (params.offset !== undefined || params.limit !== undefined) {
-    const from = Math.max(1, Math.floor(params.offset ?? 1));
-    cmd = `tail -n +${from} -- ${q}`;
-    if (params.limit !== undefined) cmd += ` | head -n ${Math.max(1, Math.floor(params.limit))}`;
-  } else {
-    cmd = `cat -- ${q}`;
-  }
-  const r = await sshRun(config, cmd);
+  const r = await sshRun(config, readTextCommand(file, { offset: params.offset, limit: params.limit }));
   if (r.failed || r.code !== 0) fail(`读取 ${file} 失败`, r, config);
   if (r.stdout.includes("\0")) {
     throw new Error(`${file} 是二进制文件，read 工具不支持；可用 exec 配合 xxd/file 等命令查看`);
@@ -150,13 +143,9 @@ async function toolWrite(params) {
   return { text: `已写入 ${file}（${Buffer.byteLength(params.content, "utf8")} 字节）`, isError: false };
 }
 
-async function toolEdit(params) {
-  const { config } = requireToolConfig(params);
-  const file = resolveRemotePath(config, params.path);
-  if (params.old_string === params.new_string) {
-    throw new Error("old_string 与 new_string 相同，无需编辑");
-  }
-  // 读取时顺带取 cksum 指纹；写回前校验指纹未变，防止并行会话/子代理的丢失更新
+// 读取待编辑文件并做安全前置校验：超限/二进制一律拒绝整体改写；
+// 读取时顺带取 cksum 指纹，写回前校验指纹未变，防止并行会话/子代理的丢失更新
+async function readEditableFile(config, file) {
   const r = await sshRun(config, catWithCksumCommand(file));
   if (r.failed || r.code !== 0) fail(`读取 ${file} 失败`, r, config);
   if (r.truncated) {
@@ -166,16 +155,18 @@ async function toolEdit(params) {
   if (content.includes("\0")) {
     throw new Error(`${file} 是二进制文件，不支持 edit`);
   }
-  const count = content.split(params.old_string).length - 1;
-  if (count === 0) {
-    throw new Error(`old_string 在 ${file} 中未找到。请先用 read 查看精确内容（注意空白与缩进）`);
+  return { content, cksum };
+}
+
+async function toolEdit(params) {
+  const { config } = requireToolConfig(params);
+  const file = resolveRemotePath(config, params.path);
+  if (params.old_string === params.new_string) {
+    throw new Error("old_string 与 new_string 相同，无需编辑");
   }
-  if (count > 1 && params.replace_all !== true) {
-    throw new Error(`old_string 在 ${file} 中出现 ${count} 处，不唯一。请提供更长、唯一的 old_string，或设 replace_all: true`);
-  }
-  const next = params.replace_all === true
-    ? content.split(params.old_string).join(params.new_string)
-    : content.replace(params.old_string, params.new_string);
+  const { content, cksum } = await readEditableFile(config, file);
+  // 查找/计数/替换算法下沉在 lib/remote-fs.mjs applyEditReplacement（异常文案逐字钉住）
+  const { count, next } = applyEditReplacement(content, params.old_string, params.new_string, { replaceAll: params.replace_all, file });
   const put = cksum !== null
     ? putFileIfUnchangedCommand(config, file, next, cksum)
     : putFileCommand(config, file, next);
@@ -197,13 +188,8 @@ async function toolGlob(params) {
   const base = resolveBaseDir(config, params.path);
   const r = await sshRun(config, findFilesCommand(base));
   if (r.failed || r.code !== 0) fail("find 失败", r);
-  const re = globToRegex(params.pattern);
-  const basePrefix = base === "." ? "" : base.replace(/\/+$/, "") + "/";
-  const files = r.stdout.split("\n")
-    .filter((l) => l !== "")
-    .map((l) => (basePrefix && l.startsWith(basePrefix) ? l.slice(basePrefix.length) : l.replace(/^\.\//, "")))
-    .filter((rel) => re.test(rel))
-    .sort();
+  // 前缀剥离/过滤/排序在 lib/remote-fs.mjs parseGlobMatches（与 globToRegex 同域）
+  const files = parseGlobMatches(r.stdout, params.pattern, base);
   const cap = 2000;
   const shown = files.slice(0, cap);
   const text = shown.length === 0
@@ -216,15 +202,7 @@ async function toolGrep(params) {
   const { config } = requireToolConfig(params);
   const base = resolveBaseDir(config, params.path);
   const max = Math.max(1, Math.floor(params.maxResults ?? 200));
-  const include = typeof params.include === "string" && params.include !== "" ? params.include : null;
-  const rgInclude = include ? ` -g ${shQuote(include)}` : "";
-  const grepInclude = include ? ` --include=${shQuote(include)}` : "";
-  const cmd = "if " + commandProbe("rg") + "; then " +
-    `rg --no-ignore --hidden -n --no-heading --color never -g '!node_modules/**' -g '!.git/**'${rgInclude} -e ${shQuote(params.pattern)} ${shQuote(base)} || [ $? -eq 1 ]; ` +
-    "else " +
-    `grep -rnE --color=never${grepInclude} -e ${shQuote(params.pattern)} ${shQuote(base)} || [ $? -eq 1 ]; ` +
-    "fi";
-  const r = await sshRun(config, cmd);
+  const r = await sshRun(config, grepCommand(params.pattern, base, params.include));
   if (r.failed || r.code !== 0) {
     const regexHint = /invalid|bad pattern|Unmatched/i.test(r.stderr) ? "（正则可能非法）" : "";
     fail(`远程 grep 失败${regexHint}`, r);
@@ -244,28 +222,6 @@ async function toolList(params) {
   return { text: `${dir}:\n${r.stdout}`, isError: false };
 }
 
-// status 探针：连通性 + 环境信息 + root 存在性 + 登录 shell
-function statusProbeCommand(config) {
-  const rootCheck = config.root
-    ? ` && ([ -d ${shQuote(config.root)} ] && echo root:ok || echo root:MISSING)`
-    : "";
-  return "echo __OK__ && pwd && uname -sm && (" + commandProbe("rg") + " && echo rg:yes || echo rg:no)" +
-    `${rootCheck} && printf 'login-shell:' && (ps -p $$ -o comm= 2>/dev/null || echo unknown)`;
-}
-
-// 从探针输出提取需要主动警告的问题
-function statusWarnings(config, stdout) {
-  const warnings = [];
-  if (config.root && stdout.includes("root:MISSING")) {
-    warnings.push(`root 目录 ${config.root} 在远程不存在，exec 的 cd 会失败——请用 set_config 修正 root`);
-  }
-  const shell = (stdout.match(/login-shell:(\S+)/) ?? [])[1] ?? "";
-  if (/^(fish|csh|tcsh|nu)/i.test(shell)) {
-    warnings.push(`远程登录 shell 是 ${shell}（非 POSIX）。本插件假定 POSIX shell，功能可能全部异常——建议把该用户登录 shell 改为 bash/sh`);
-  }
-  return warnings;
-}
-
 async function toolStatus() {
   const { path: configPath, config, error } = resolveConfig(process.cwd());
   const header = (configPath ? `配置文件：${configPath}` : `未找到配置文件（查找位置含 <workspace>/.zcode/${CONFIG_BASENAME} 与 ~/.zcode/${CONFIG_BASENAME}）`) + (error ? `\n${error}` : "");
@@ -275,9 +231,13 @@ async function toolStatus() {
   const profileList = Object.entries(config.hosts ?? {})
     .map(([n, h]) => `${n}=${h?.host}${h?.root ? ":" + h.root : ""}`)
     .join("、");
-  const summary = `host=${config.host}  root=${config.root ?? "(未设置)"}  模式=${resolveMode(config) === "collab" ? "本机协作" : "远程专用"}` +
-    `  sudo提权=${readSudoPass(config) ? "已配置" : config.sudoPrompt !== false && process.platform === "win32" ? "弹窗（未配置密码时）" : "未配置"}` +
-    `  本地放行=${resolveMode(config) === "collab" ? "（协作模式，本地全放行）" : Array.isArray(config.localAllow) && config.localAllow.length > 0 ? config.localAllow.length + " 个目录" : "无"}` +
+  // 四段展示值先命名再拼串（原单行四个嵌套三元不可扫读）；展示文案逐字不变
+  const modeText = resolveMode(config) === "collab" ? "本机协作" : "远程专用";
+  const sudoText = readSudoPass(config) ? "已配置" : config.sudoPrompt !== false && process.platform === "win32" ? "弹窗（未配置密码时）" : "未配置";
+  const allowText = resolveMode(config) === "collab" ? "（协作模式，本地全放行）" : Array.isArray(config.localAllow) && config.localAllow.length > 0 ? config.localAllow.length + " 个目录" : "无";
+  const summary = `host=${config.host}  root=${config.root ?? "(未设置)"}  模式=${modeText}` +
+    `  sudo提权=${sudoText}` +
+    `  本地放行=${allowText}` +
     `  主机档案=${profileList || "无"}`;
   const started = Date.now();
   const r = await sshRun(config, statusProbeCommand(config), { timeoutMs: 20000 });
@@ -290,10 +250,50 @@ async function toolStatus() {
       isError: true,
     };
   }
-  const warnings = statusWarnings(config, r.stdout);
+  const warnings = parseStatusWarnings(config, r.stdout);
   return {
     text: `${header}\n${summary}\n连接正常（${latency}ms）：\n${r.stdout.trim()}` +
       (warnings.length > 0 ? `\n\n[警告]\n- ${warnings.join("\n- ")}` : ""),
+    isError: false,
+  };
+}
+
+// 删除命名档案分支：档案不存在时报出剩余名单，删空 hosts 段时顺带移除该键
+function removeProfileEntry(old, name, target) {
+  if (!isActive(old)) throw new Error("尚无有效配置，无法删除档案");
+  if (!old.hosts?.[name]) {
+    throw new Error(`配置中没有主机档案 ${name}（现有：${Object.keys(old.hosts ?? {}).join("、") || "无"}）`);
+  }
+  const next = { ...old, hosts: { ...old.hosts } };
+  delete next.hosts[name];
+  if (Object.keys(next.hosts).length === 0) delete next.hosts;
+  saveConfig(target, next);
+  return { text: `已删除主机档案 ${name}。剩余档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}`, isError: false };
+}
+
+// 增改命名档案分支：档案名校验后写入 hosts[name]，字段未提供的沿用旧值（mergeHostFields）
+function saveProfileEntry(old, params, target) {
+  const name = params.profile.trim();
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) throw new Error("档案名仅限字母/数字/_/-（≤32 字符）");
+  if (!isActive(old)) throw new Error("请先用 /remote-setup 配置默认主机，再添加多主机档案");
+  const entry = mergeHostFields(params, old.hosts?.[name] ?? {});
+  const next = { ...old, hosts: { ...(old.hosts ?? {}), [name]: entry } };
+  saveConfig(target, next);
+  chmodIfSecret(target, next);
+  return {
+    text: `已保存主机档案 ${name} 到 ${target}：\n${JSON.stringify(maskedHostSummary(entry), null, 2)}\n其他工具传 profile:"${name}" 即可切换到该主机（档案未设置的字段沿用顶层默认）。`,
+    isError: false,
+  };
+}
+
+// 顶层默认主机分支：保留 hosts 段不动（只改顶层字段）
+function saveDefaultHost(old, params, target) {
+  const next = mergeHostFields(params, old);
+  if (old.hosts) next.hosts = old.hosts;
+  saveConfig(target, next);
+  chmodIfSecret(target, next);
+  return {
+    text: `已保存配置到 ${target}：\n${JSON.stringify(maskedHostSummary(next), null, 2)}\n主机档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}\n说明：配置 sudoPass 后 sudo 与 root-only 读写自动提权（密码仅经 stdin）；localAllow 目录内的本地操作放行。`,
     isError: false,
   };
 }
@@ -304,43 +304,14 @@ async function toolSetConfig(params) {
   // 落盘目标：显式指定 > 已存在的配置文件 > 候选链第一位（含 ZCODE_REMOTE_CONFIG 覆盖）
   const target = path.resolve(params.configPath || resolved.path || configCandidates(process.cwd())[0]);
 
-  // 删除命名档案
+  // 三个分支（删除档案 / 增改档案 / 顶层默认主机）互斥且各有独立校验与回执，分发保持一行一支
   if (typeof params.removeProfile === "string" && params.removeProfile !== "") {
-    if (!isActive(old)) throw new Error("尚无有效配置，无法删除档案");
-    if (!old.hosts?.[params.removeProfile]) {
-      throw new Error(`配置中没有主机档案 ${params.removeProfile}（现有：${Object.keys(old.hosts ?? {}).join("、") || "无"}）`);
-    }
-    const next = { ...old, hosts: { ...old.hosts } };
-    delete next.hosts[params.removeProfile];
-    if (Object.keys(next.hosts).length === 0) delete next.hosts;
-    saveConfig(target, next);
-    return { text: `已删除主机档案 ${params.removeProfile}。剩余档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}`, isError: false };
+    return removeProfileEntry(old, params.removeProfile, target);
   }
-
-  // 增改命名档案（hosts 段）
   if (typeof params.profile === "string" && params.profile !== "") {
-    const name = params.profile.trim();
-    if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) throw new Error("档案名仅限字母/数字/_/-（≤32 字符）");
-    if (!isActive(old)) throw new Error("请先用 /remote-setup 配置默认主机，再添加多主机档案");
-    const entry = mergeHostFields(params, old.hosts?.[name] ?? {});
-    const next = { ...old, hosts: { ...(old.hosts ?? {}), [name]: entry } };
-    saveConfig(target, next);
-    chmodIfSecret(target, next);
-    return {
-      text: `已保存主机档案 ${name} 到 ${target}：\n${JSON.stringify(maskedHostSummary(entry), null, 2)}\n其他工具传 profile:"${name}" 即可切换到该主机（档案未设置的字段沿用顶层默认）。`,
-      isError: false,
-    };
+    return saveProfileEntry(old, params, target);
   }
-
-  // 顶层默认主机（保留 hosts 段不动）
-  const next = mergeHostFields(params, old);
-  if (old.hosts) next.hosts = old.hosts;
-  saveConfig(target, next);
-  chmodIfSecret(target, next);
-  return {
-    text: `已保存配置到 ${target}：\n${JSON.stringify(maskedHostSummary(next), null, 2)}\n主机档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}\n说明：配置 sudoPass 后 sudo 与 root-only 读写自动提权（密码仅经 stdin）；localAllow 目录内的本地操作放行。`,
-    isError: false,
-  };
+  return saveDefaultHost(old, params, target);
 }
 
 // ---------- 文件互传（本机 ⇄ 远程） ----------
@@ -385,37 +356,33 @@ async function toolUpload(params) {
   return { text: `已上传 ${localAbs} → ${remoteTarget}（${content.length} 字节${params.executable === true ? "，已 chmod +x" : ""}）`, isError: false };
 }
 
-async function toolDownload(params) {
-  const { config } = requireToolConfig(params);
-  if (typeof params.localPath !== "string" || params.localPath.trim() === "") {
-    throw new Error("缺少 localPath（本机目标路径）");
-  }
-  const remoteTarget = resolveRemotePath(config, params.remotePath);
-  const localAbs = path.resolve(params.localPath);
-
-  if (params.recursive === true) {
-    const list = await sshRun(config, findFilesCommand(remoteTarget));
-    if (list.failed || list.code !== 0) fail("列出远程目录失败", list);
-    const prefix = remoteTarget.replace(/\/+$/, "") + "/";
-    const files = list.stdout.split("\n")
-      .filter((l) => l !== "")
-      .map((l) => (l.startsWith(prefix) ? l.slice(prefix.length) : l));
-    if (files.length > DOWNLOAD_MAX_FILES) throw new Error(`远程目录文件数 ${files.length} 超过 ${DOWNLOAD_MAX_FILES} 上限，请分目录拉取或先压缩`);
-    let bytes = 0;
-    for (const rel of files) {
-      const get = getFileCommand(config, remoteJoin(remoteTarget, rel));
-      const r = await sshRun(config, get.command, { input: get.input, raw: true, timeoutMs: TRANSFER_TIMEOUT_MS });
-      if (r.failed || r.code !== 0 || r.truncated) {
-        fail(`下载 ${rel} 失败`, r.truncated && !r.stderr ? { code: r.code, stderr: "超过单文件大小上限" } : r, config);
-      }
-      const dest = path.join(localAbs, ...rel.split("/"));
-      mkdirSync(path.dirname(dest), { recursive: true });
-      writeFileSync(dest, r.stdoutBuf);
-      bytes += r.stdoutBuf.length;
+// 递归下载分支：先枚举远程文件清单，再逐文件串行拉取；任一文件失败即中止
+// （已落盘文件保留，与上传的逐文件语义一致）；清单条数超限时引导分目录/先压缩
+async function downloadDirectory(config, remoteTarget, localAbs) {
+  const list = await sshRun(config, findFilesCommand(remoteTarget));
+  if (list.failed || list.code !== 0) fail("列出远程目录失败", list);
+  const prefix = remoteTarget.replace(/\/+$/, "") + "/";
+  const files = list.stdout.split("\n")
+    .filter((l) => l !== "")
+    .map((l) => (l.startsWith(prefix) ? l.slice(prefix.length) : l));
+  if (files.length > DOWNLOAD_MAX_FILES) throw new Error(`远程目录文件数 ${files.length} 超过 ${DOWNLOAD_MAX_FILES} 上限，请分目录拉取或先压缩`);
+  let bytes = 0;
+  for (const rel of files) {
+    const get = getFileCommand(config, remoteJoin(remoteTarget, rel));
+    const r = await sshRun(config, get.command, { input: get.input, raw: true, timeoutMs: TRANSFER_TIMEOUT_MS });
+    if (r.failed || r.code !== 0 || r.truncated) {
+      fail(`下载 ${rel} 失败`, r.truncated && !r.stderr ? { code: r.code, stderr: "超过单文件大小上限" } : r, config);
     }
-    return { text: `已下载 ${remoteTarget} → ${localAbs}（${files.length} 个文件，${bytes} 字节）`, isError: false };
+    const dest = path.join(localAbs, ...rel.split("/"));
+    mkdirSync(path.dirname(dest), { recursive: true });
+    writeFileSync(dest, r.stdoutBuf);
+    bytes += r.stdoutBuf.length;
   }
+  return { text: `已下载 ${remoteTarget} → ${localAbs}（${files.length} 个文件，${bytes} 字节）`, isError: false };
+}
 
+// 单文件下载分支：远端读取成功后才落盘，失败不产生/破坏本地文件（DEVELOPMENT §4 清单的对照实现）
+async function downloadSingleFile(config, remoteTarget, localAbs) {
   const get = getFileCommand(config, remoteTarget);
   const r = await sshRun(config, get.command, { input: get.input, raw: true, timeoutMs: TRANSFER_TIMEOUT_MS });
   if (r.failed || r.code !== 0) {
@@ -425,10 +392,23 @@ async function toolDownload(params) {
     fail("下载失败", r, config);
   }
   if (r.truncated) throw new Error(`文件超过 ${MAX_RAW_BYTES} 字节上限`);
-  // 远端读取成功后才落盘，失败不产生/破坏本地文件
   mkdirSync(path.dirname(localAbs), { recursive: true });
   writeFileSync(localAbs, r.stdoutBuf);
   return { text: `已下载 ${remoteTarget} → ${localAbs}（${r.stdoutBuf.length} 字节）`, isError: false };
+}
+
+async function toolDownload(params) {
+  const { config } = requireToolConfig(params);
+  if (typeof params.localPath !== "string" || params.localPath.trim() === "") {
+    throw new Error("缺少 localPath（本机目标路径）");
+  }
+  const remoteTarget = resolveRemotePath(config, params.remotePath);
+  const localAbs = path.resolve(params.localPath);
+
+  if (params.recursive === true) {
+    return downloadDirectory(config, remoteTarget, localAbs);
+  }
+  return downloadSingleFile(config, remoteTarget, localAbs);
 }
 
 // ---------- 远程后台任务 ----------
@@ -452,7 +432,8 @@ async function toolTaskStart(params) {
   for (let attempt = 0; attempt < 3; attempt++) {
     id = makeTaskId(params.name);
     r = await sshRun(config, taskStartCommand(id, command, { cwd, notify, owner }), { timeoutMs: 20000 });
-    if (r.failed || r.code === 0 || !/E_EXISTS/.test(r.stdout + r.stderr)) break;
+    // 冲突哨兵经 lib/tasks.mjs 的 TASK_ID_CONFLICT_MARK（远程脚本与消费端同源，改任一侧必核对另一侧）
+    if (r.failed || r.code === 0 || !(r.stdout + r.stderr).includes(TASK_ID_CONFLICT_MARK)) break;
     r = null;
   }
   if (r === null) throw new Error("任务 id 连续冲突（极小概率），请重试 task_start");
@@ -485,7 +466,7 @@ async function toolTaskLogs(params) {
   return { text: `任务 ${params.id}：\n${r.stdout.trim()}`, isError: false };
 }
 
-async function toolTaskList() {
+async function toolTaskList(params) {
   const { config } = requireToolConfig(params);
   const r = await sshRun(config, taskListCommand());
   if (r.failed || r.code !== 0) fail(`列出任务失败`, r);
@@ -524,6 +505,11 @@ const handlers = {
 
 // ---------- MCP 协议 ----------
 
+// 协议常量集中命名：宿主未回传协议版本时的回退值与 JSON-RPC 标准错误码
+const MCP_PROTOCOL_VERSION = "2024-11-05";
+const JSONRPC_METHOD_NOT_FOUND = -32601;
+const JSONRPC_INTERNAL_ERROR = -32603;
+
 function respond(id, payload) {
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, ...payload }) + "\n");
 }
@@ -532,7 +518,7 @@ async function handleRequest(msg) {
   if (msg.method === "initialize") {
     respond(msg.id, {
       result: {
-        protocolVersion: msg.params?.protocolVersion ?? "2024-11-05",
+        protocolVersion: msg.params?.protocolVersion ?? MCP_PROTOCOL_VERSION,
         capabilities: { tools: {} },
         serverInfo,
       },
@@ -555,12 +541,12 @@ async function handleRequest(msg) {
       respond(msg.id, { result: { content: [{ type: "text", text: err.message }], isError: true } });
     }
   } else {
-    respond(msg.id, { error: { code: -32601, message: `Method not found: ${msg.method}` } });
+    respond(msg.id, { error: { code: JSONRPC_METHOD_NOT_FOUND, message: `Method not found: ${msg.method}` } });
   }
 }
 
-process.on("uncaughtException", (err) => console.error("[remote-ssh] uncaught:", err));
-process.on("unhandledRejection", (err) => console.error("[remote-ssh] unhandled:", err));
+process.on("uncaughtException", (err) => logDiag("uncaught:", err));
+process.on("unhandledRejection", (err) => logDiag("unhandled:", err));
 
 // 并发分发：每个请求独立执行，慢命令不阻塞后续工具调用。
 // 宿主对单次工具调用约 30s 超时——串行处理会让被宿主放弃的长命令把整个服务器占住，
@@ -568,8 +554,8 @@ process.on("unhandledRejection", (err) => console.error("[remote-ssh] unhandled:
 const dispatch = (m) => {
   if (m.id === undefined || m.id === null) return;
   handleRequest(m).catch((err) => {
-    console.error("[remote-ssh] 处理消息失败:", err);
-    respond(m.id, { error: { code: -32603, message: `Internal error: ${err.message}` } });
+    logDiag("处理消息失败:", err);
+    respond(m.id, { error: { code: JSONRPC_INTERNAL_ERROR, message: `Internal error: ${err.message}` } });
   });
 };
 
@@ -580,7 +566,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   try {
     msg = JSON.parse(trimmed);
   } catch {
-    console.error("[remote-ssh] 忽略非法 JSON 行");
+    logDiag("忽略非法 JSON 行");
     continue;
   }
   if (Array.isArray(msg)) msg.forEach(dispatch);

@@ -5,7 +5,7 @@
 // 未激活时静默。
 import {
   FAST_CONNECT_TIMEOUT, fetchRemoteBriefing, formatTaskNotifications, isActive, localAllowRoots,
-  readStdin, readSudoPass, resolveConfig, resolveMode, sshRun, taskNotifySweepCommand, taskOwnerKey,
+  logDiag, readStdin, readSudoPass, resolveConfig, resolveMode, sshRun, taskNotifySweepCommand, taskOwnerKey,
 } from "../lib/common.mjs";
 
 // 兜底扫描的 ssh 预算：钩子内 15s（DEVELOPMENT §3）——失败静默，不影响主上下文注入
@@ -72,6 +72,7 @@ try {
   }));
   process.exit(0);
 } catch (err) {
-  console.error("[remote-ssh] context 钩子异常（跳过）：", err);
+  // 异常日志走统一外壳 logDiag（lib/log.mjs）：实参形态与原 console.error 一致，stderr 逐字相同
+  logDiag("context 钩子异常（跳过）：", err);
   process.exit(0);
 }
