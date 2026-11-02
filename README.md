@@ -17,7 +17,8 @@ ZCode（本地）
   `exec`（=Bash）、`read`（=Read）、`write`（=Write）、`edit`（=Edit，精确字符串替换）、
   `glob`（=Glob）、`grep`（=Grep，优先 rg、回退 grep -rnE）、`list`（ls -la）、
   `upload`/`download`（本机⇄远程互传）、
-  `status`（配置 + 连接测试）、`set_config`（写配置）。
+  `status`（配置 + 连接测试）、`set_config`（写配置）；另有 5 个后台任务工具
+  `task_start`/`task_result`/`task_logs`/`task_list`/`task_stop`（见「后台任务」一节）。
 - **钩子**：`PreToolUse` 在远程专用模式（`mode: "remote"`）时 deny 本地文件/命令工具（deny 理由里给出对应远程工具名）；
   `SessionStart` / `UserPromptSubmit` 注入远程工作区上下文，让模型从一开始就走远程工具。
 - 未配置 host 时插件完全静默（钩子直接放行，MCP 工具报"未配置"），不影响本地工作区。
