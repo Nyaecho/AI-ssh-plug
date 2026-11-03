@@ -1,4 +1,4 @@
-// PreToolUse 钩子：远程工作区激活且 enforce 时，拦截本地文件/命令工具，
+// PreToolUse 钩子：远程工作区激活且 resolveMode 为 remote 时，拦截本地文件/命令工具，
 // deny 理由中给出对应的远程工具名；落在本地白名单（localAllow/内置可视化目录）内的操作放行。
 // 任何内部错误都放行（fail-open），避免把会话卡死。
 import {

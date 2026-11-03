@@ -187,14 +187,37 @@ docs/       架构与规范（本目录）
   校验/前置 throw 收敛到 `fail(message)` 消息定形形态，mcp-server 内工具失败类 throw 自此单一出口
   （lib 校验构建器的定形 throw 不在包裹范围，同经 catch 转换）。等价性证据：test/ 原样未动，
   40 tests 全绿；`grep -n "throw"` 在 mcp-server.mjs 仅剩 fail() 内部 3 个构造点。
-- **tool-defs waitMs 描述文本与实现的人工耦合**：tool-defs.mjs 中 task_result 的"0-25000，默认 20000"
-  是纯文本，与 `lib/tasks.mjs` 的 `TASK_WAIT_MAX_SECONDS = 25`（构建器内秒制钳制）及 mcp-server.mjs 的
-  `clamp(params.waitMs ?? 20000, 0, TASK_WAIT_MAX_SECONDS * 1000)`（毫秒钳制 + 默认值）之间没有一致性机制，
-  靠人工对账；任一侧单独改动即漂移（判例见 §10 判例 4）。
-- **task_start 换 id 重试路径无集成验证**（scripts/mcp-server.mjs:454-461）：撞 id（远程排他 mkdir 回显
-  E_EXISTS 哨兵）后 3 次换 id 重试的消费端循环无集成测试——构建器侧已有单测（哨兵产物 unit.test.mjs:147、
-  id 熵 :157），重试/耗尽分支本身未被覆盖，因撞 id 需真实主机并行提交才能构造。
-  触发条件：有真实 ssh 主机时补集成验证。
-- **两处文件头注释仍用旧词"enforce"**（scripts/pre-tool-use.mjs:1、lib/local-allow.mjs:1）：实际判定为
-  `resolveMode(config) === "remote"`（pre-tool-use.mjs:49），enforce 已是废弃兼容别名——属状态描述过时、
-  非行为缺陷。触发条件：未来代码批次触碰这两个文件时顺带勘误注释。
+- **tool-defs 等待/默认值描述文本与实现的人工耦合**——**已解决（0.12.3，单源化棒）**。
+  0.12.2 时点事实（登记史，保留）：tool-defs.mjs 中 task_result 的"0-25000，默认 20000"是纯文本，与
+  `lib/tasks.mjs` 的 `TASK_WAIT_MAX_SECONDS = 25`（构建器内秒制钳制）及 mcp-server.mjs 的 waitMs
+  毫秒钳制默认（20000）之间没有一致性机制，靠人工对账；任一侧单独改动即漂移（判例见 §10 判例 4）。
+  清偿说明（0.12.3）：等待默认值提升为具名常量 `TASK_RESULT_DEFAULT_WAIT_MS = 20000`（lib/tasks.mjs，
+  经 common barrel 导出），mcp-server 的 clamp 默认、taskResultCommand 的秒制默认（常量/1000=20）与
+  tool-defs 描述文本（"≤ 25s"/"0-25000"/"默认 20000"）全部改为经该常量（及 TASK_WAIT_MAX_SECONDS）
+  引用/插值；渲染产物与历史文本逐字节一致（插值前后 tools/list 描述对比存证）。同批清偿同类的
+  tail 默认值耦合：task_result"默认 80"、task_logs"默认 200" → `TASK_RESULT_DEFAULT_TAIL_LINES` /
+  `TASK_LOGS_DEFAULT_TAIL_LINES`。**同批全清（0.12.3 扩权补充）**：exec 描述"约 25 秒
+  超时"与 timeoutMs"1000-600000，默认 25000" → lib/ssh.mjs 超时三界 DEFAULT/MIN/MAX_TIMEOUT_MS 导出
+  插值（25 秒处 = 常量/1000）；grep maxResults"默认 200" → `GREP_DEFAULT_MAX_RESULTS` 迁入
+  lib/remote-fs.mjs（grepCommand 同域），mcp-server toolGrep 的内联 `?? 200` 改引用；set_config
+  sudoPrompt"15 分钟" → lib/prompt.mjs `PROMPT_CACHE_MS` 导出插值（分钟 = 常量/60000）。
+  渲染产物均逐字节一致（插值前后对比存证）。至此 tool-defs 全部数值型"文本×常量"耦合清偿完毕
+  （read/task_logs 的 offset"从 1 开始/1 起始"属翻页约定、timeoutMs 描述中"宿主约 30s"属宿主侧
+  事实，均不属本类耦合）。
+- **task_start 换 id 重试路径**（scripts/mcp-server.mjs toolTaskStart）——**判定已抽纯函数并有单测
+  （0.12.3）；真实主机上的 id 竞态端到端场景仍属用户实测项**。
+  0.12.2 时点事实（登记史，保留）：撞 id（远程排他 mkdir 回显 E_EXISTS 哨兵）后 3 次换 id 重试的
+  消费端循环内嵌 server 且无测试——构建器侧已有单测（哨兵产物、id 熵），重试/耗尽分支未被覆盖，
+  因撞 id 需真实主机并行提交才能构造。
+  清偿说明（0.12.3）：重试判定抽为 lib/tasks.mjs 纯函数 `isTaskIdConflict(r)`（判定=ssh 已执行 &&
+  退出码非 0 && 输出含 TASK_ID_CONFLICT_MARK，与原 break 条件取反逐字等价），server 循环改调用它
+  （循环结构、3 次上限、break 时机、耗尽文案"任务 id 连续冲突…"逐字不变）；unit.test.mjs 新增对抗
+  矩阵单测（1 例 13 断言：stdout/stderr 两侧哨兵各测、多行杂讯中命中、非冲突失败停、code=0 停、
+  failed 停、空输出/缺字段/空对象/null/undefined 一律停不抛错、两端哨兵同源）。
+  收窄后的遗留：**并行提交撞 id → 换 id 重试 → 耗尽文案的真实主机端到端时序**无法在本套件构造
+  （需真实 ssh 主机并行提交），仍属用户实测项——单测钉住的是重试判定决策本身，消费端循环的时序
+  行为靠逐字等价迁移保障。触发条件：有真实 ssh 主机时补集成验证。
+- **两处文件头注释仍用旧词"enforce"**（scripts/pre-tool-use.mjs:1、lib/local-allow.mjs:1）——
+  **已解决（0.12.3，纯注释勘误）**。实际判定为 `resolveMode(config) === "remote"`（pre-tool-use.mjs:49），
+  enforce 已是废弃兼容别名——属状态描述过时、非行为缺陷；两处措辞已改为与判定一致
+  （"resolveMode 为 remote"），代码零变化（git diff 仅注释行）。

@@ -6,10 +6,11 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
   CONFIG_BASENAME, CONFLICT_EXIT_CODE, FAST_CONNECT_TIMEOUT, MAX_RAW_BYTES, MAX_STREAM_BYTES,
-  TASK_ID_CONFLICT_MARK, TASK_WAIT_MAX_SECONDS, applyEditReplacement, cacheSudoPass,
+  TASK_RESULT_DEFAULT_WAIT_MS, TASK_WAIT_MAX_SECONDS, applyEditReplacement, cacheSudoPass,
   catWithCksumCommand, cdPrefix, chmodIfSecret, clamp, composeExec, configCandidates,
   dropCachedSudoPass, effectiveSudoConfig, effectiveSudoPass, findFilesCommand, getFileCommand,
-  grepCommand, isActive, isPromptSupported, logDiag, makeTaskId, maskedHostSummary,
+  GREP_DEFAULT_MAX_RESULTS, grepCommand, isActive, isPromptSupported, isTaskIdConflict, logDiag,
+  makeTaskId, maskedHostSummary,
   mergeHostFields, parseGlobMatches, parseStatusWarnings, parseTaskList, promptLocalPassword,
   putFileCommand, putFileIfUnchangedCommand, readSudoPass, readTextCommand, remoteJoin,
   resolveConfig, resolveMode, resolveProfileConfig, resolveRemotePath, saveConfig,
@@ -220,7 +221,7 @@ async function toolGlob(params) {
 async function toolGrep(params) {
   const { config } = requireToolConfig(params);
   const base = resolveBaseDir(config, params.path);
-  const max = Math.max(1, Math.floor(params.maxResults ?? 200));
+  const max = Math.max(1, Math.floor(params.maxResults ?? GREP_DEFAULT_MAX_RESULTS));
   const r = await sshRun(config, grepCommand(params.pattern, base, params.include));
   if (r.failed || r.code !== 0) {
     const regexHint = /invalid|bad pattern|Unmatched/i.test(r.stderr) ? "（正则可能非法）" : "";
@@ -454,8 +455,9 @@ async function toolTaskStart(params) {
   for (let attempt = 0; attempt < 3; attempt++) {
     id = makeTaskId(params.name);
     r = await sshRun(config, taskStartCommand(id, command, { cwd, notify, owner }), { timeoutMs: 20000 });
-    // 冲突哨兵经 lib/tasks.mjs 的 TASK_ID_CONFLICT_MARK（远程脚本与消费端同源，改任一侧必核对另一侧）
-    if (r.failed || r.code === 0 || !(r.stdout + r.stderr).includes(TASK_ID_CONFLICT_MARK)) break;
+    // 重试判定下沉 lib/tasks.mjs isTaskIdConflict（对抗矩阵单测覆盖，与哨兵产物同源）：
+    // 返回 true 即"撞 id 该换名重试"，取反与原 break 条件逐字等价（De Morgan）
+    if (!isTaskIdConflict(r)) break;
     r = null;
   }
   if (r === null) fail("任务 id 连续冲突（极小概率），请重试 task_start");
@@ -473,7 +475,7 @@ const TASK_RESULT_GRACE_MS = 10000;
 
 async function toolTaskResult(params) {
   const { config } = requireToolConfig(params);
-  const waitMs = clamp(params.waitMs ?? 20000, 0, TASK_WAIT_MAX_SECONDS * 1000);
+  const waitMs = clamp(params.waitMs ?? TASK_RESULT_DEFAULT_WAIT_MS, 0, TASK_WAIT_MAX_SECONDS * 1000);
   const r = await sshRun(config, taskResultCommand(params.id, Math.round(waitMs / 1000), params.tail), {
     timeoutMs: waitMs + TASK_RESULT_GRACE_MS,
   });

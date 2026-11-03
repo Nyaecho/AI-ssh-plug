@@ -1,6 +1,16 @@
 // MCP 工具定义（纯数据，无逻辑）：名称、面向模型的说明与 JSON Schema。
 // 修改这里等于修改模型看到的工具契约——描述是引导模型正确使用的主要渠道，慎重措辞。
 // 配套的处理器在 scripts/mcp-server.mjs 的 handlers 表中注册，两侧必须一一对应。
+// 超时/默认值类数值一律经 lib 常量插值、不写字面量：描述文本与实现曾靠人工对账发生漂移
+// （DEVELOPMENT §10 判例 4），单源后改常量即两侧同步。
+
+// 数值单源：超时/等待/尾部行数/结果上限等描述字面量与 lib 实现共用同一常量
+// （经 common barrel，scripts 只 import 它）
+import {
+  DEFAULT_TIMEOUT_MS, GREP_DEFAULT_MAX_RESULTS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, PROMPT_CACHE_MS,
+  TASK_LOGS_DEFAULT_TAIL_LINES, TASK_RESULT_DEFAULT_TAIL_LINES, TASK_RESULT_DEFAULT_WAIT_MS,
+  TASK_WAIT_MAX_SECONDS,
+} from "../lib/common.mjs";
 
 // 多主机：除 status/set_config 外的所有远程工具统一注入可选 profile 参数（DRY）
 const PROFILE_ARG = {
@@ -12,7 +22,7 @@ const RAW_TOOL_DEFINITIONS = [
     name: "exec",
     description:
       "在远程执行 shell 命令，返回 stdout/stderr/退出码（工作目录默认 root，可用 cwd 覆盖）。" +
-      "单次调用约 25 秒超时，更久的命令用 task_start。远程无 TTY：确认类加 -y/--yes 或管道预填，必须 TTY 的程序设 pty=true。" +
+      `单次调用约 ${DEFAULT_TIMEOUT_MS / 1000} 秒超时，更久的命令用 task_start。远程无 TTY：确认类加 -y/--yes 或管道预填，必须 TTY 的程序设 pty=true。` +
       "已配置 sudo 密码时直接写 sudo <命令> 自动提权（勿手输密码）；非标准位置用 {{SUDO_PASS}} 占位符。",
     inputSchema: {
       type: "object",
@@ -21,7 +31,7 @@ const RAW_TOOL_DEFINITIONS = [
         cwd: { type: "string", description: "可选：本次命令的工作目录（远程绝对路径或相对 root 的路径）" },
         stdin: { type: "string", description: "可选：发送到远程命令 stdin 的内容（可预填交互应答；已配置 sudo 密码时接在自动注入的密码行之后）" },
         pty: { type: "boolean", description: "可选：分配远程伪终端（ssh -tt），用于必须存在 TTY 的程序；stdout/stderr 会合并" },
-        timeoutMs: { type: "number", description: "可选：超时毫秒数，1000-600000，默认 25000（宿主约 30s 会先超时，长任务请用 task_start）" },
+        timeoutMs: { type: "number", description: `可选：超时毫秒数，${MIN_TIMEOUT_MS}-${MAX_TIMEOUT_MS}，默认 ${DEFAULT_TIMEOUT_MS}（宿主约 30s 会先超时，长任务请用 task_start）` },
       },
       required: ["command"],
     },
@@ -86,7 +96,7 @@ const RAW_TOOL_DEFINITIONS = [
         pattern: { type: "string", description: "扩展正则表达式（ERE）" },
         path: { type: "string", description: "可选：搜索的起始目录，默认 root" },
         include: { type: "string", description: "可选：文件名过滤 glob，如 *.ts" },
-        maxResults: { type: "number", description: "可选：最多返回条数，默认 200" },
+        maxResults: { type: "number", description: `可选：最多返回条数，默认 ${GREP_DEFAULT_MAX_RESULTS}` },
       },
       required: ["pattern"],
     },
@@ -144,25 +154,25 @@ const RAW_TOOL_DEFINITIONS = [
   },
   {
     name: "task_result",
-    description: "等待后台任务完成（waitMs ≤ 25s）并返回退出码与日志尾部；未完成返回 running，可重复调用。",
+    description: `等待后台任务完成（waitMs ≤ ${TASK_WAIT_MAX_SECONDS}s）并返回退出码与日志尾部；未完成返回 running，可重复调用。`,
     inputSchema: {
       type: "object",
       properties: {
         id: { type: "string", description: "task_start 返回的任务 id" },
-        waitMs: { type: "number", description: "可选：最长等待毫秒数，0-25000，默认 20000" },
-        tail: { type: "number", description: "可选：返回日志尾部行数，默认 80" },
+        waitMs: { type: "number", description: `可选：最长等待毫秒数，0-${TASK_WAIT_MAX_SECONDS * 1000}，默认 ${TASK_RESULT_DEFAULT_WAIT_MS}` },
+        tail: { type: "number", description: `可选：返回日志尾部行数，默认 ${TASK_RESULT_DEFAULT_TAIL_LINES}` },
       },
       required: ["id"],
     },
   },
   {
     name: "task_logs",
-    description: "查看后台任务日志与状态（不等待）；默认尾部 200 行，offset 从第 N 行翻页。",
+    description: `查看后台任务日志与状态（不等待）；默认尾部 ${TASK_LOGS_DEFAULT_TAIL_LINES} 行，offset 从第 N 行翻页。`,
     inputSchema: {
       type: "object",
       properties: {
         id: { type: "string", description: "任务 id" },
-        tail: { type: "number", description: "可选：尾部行数，默认 200" },
+        tail: { type: "number", description: `可选：尾部行数，默认 ${TASK_LOGS_DEFAULT_TAIL_LINES}` },
         offset: { type: "number", description: "可选：从第 N 行开始读（1 起始，用于翻页）" },
       },
       required: ["id"],
@@ -202,7 +212,7 @@ const RAW_TOOL_DEFINITIONS = [
         mode: { type: "string", description: "可选：工作模式——\"remote\"（默认，本地工具拦截，纯远程）或 \"collab\"（本机+远程协作，本地工具放行并给分工指引）" },
         enforce: { type: "boolean", description: "已废弃的兼容别名：false 等价 mode=collab，true 等价 mode=remote；优先用 mode" },
         sudoPass: { type: "string", description: "可选：远程 sudo 密码；保存后工具回执与 status 只显示\"已配置\"，绝不会回显；空字符串表示清除；也可用环境变量 ZCODE_REMOTE_SUDO_PASS 代替落盘" },
-        sudoPrompt: { type: "boolean", description: "可选：未配置 sudoPass 时，exec 遇到 sudo 命令是否弹本机输入框要密码（仅 Windows，密码只存内存 15 分钟），默认 true" },
+        sudoPrompt: { type: "boolean", description: `可选：未配置 sudoPass 时，exec 遇到 sudo 命令是否弹本机输入框要密码（仅 Windows，密码只存内存 ${PROMPT_CACHE_MS / 60000} 分钟），默认 true` },
         localAllow: { type: "array", items: { type: "string" }, description: "可选：本地放行目录列表（绝对路径或相对工作区），其中的本地文件操作/shell 命令不拦截；空数组表示清除" },
         profile: { type: "string", description: "可选：命名主机档案名（字母/数字/_/-）——本次更新写入 hosts[profile]，供其他工具用 profile 参数切换；档案字段未设置的沿用顶层默认" },
         removeProfile: { type: "string", description: "可选：删除指定名称的主机档案" },

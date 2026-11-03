@@ -154,6 +154,33 @@ test("后台任务命令构建：排他 mkdir、notify 标记、E_EXISTS、结�
   assert.throws(() => lib.taskLogsCommand('x"; rm -rf /', {}));
 });
 
+test("isTaskIdConflict：换 id 重试判定对抗矩阵（仅排他 mkdir 撞 id 才重试，其余一律停）", () => {
+  // 决策语义：true=撞 id 该换名重试（server 循环据此继续，3 次上限在消费端 mcp-server）；
+  // false=照常 break 上抛。判定=ssh 已执行(未 failed) && 退出码非 0 && 输出含哨兵——
+  // 与 mcp-server 原 break 条件 `r.failed || r.code === 0 || !(r.stdout + r.stderr).includes(MARK)` 取反逐字等价。
+  // 重试：哨兵在 stdout 侧（taskStartCommand 撞 id 的真实回显形态）
+  assert.equal(lib.isTaskIdConflict({ failed: false, code: 1, stdout: "E_EXISTS 任务 id 冲突", stderr: "" }), true);
+  // 重试：哨兵在 stderr 侧（实现合并 stdout+stderr 检索，两端各测）
+  assert.equal(lib.isTaskIdConflict({ failed: false, code: 1, stdout: "", stderr: "E_EXISTS 任务 id 冲突" }), true);
+  // 重试：哨兵夹在多行杂讯中（真实 ssh 输出可能混入 motd/告警）
+  assert.equal(lib.isTaskIdConflict({ failed: false, code: 1, stdout: "Warning: motd\n", stderr: "E_EXISTS 任务 id 冲突\n" }), true);
+  // 停：非冲突失败（退出码非 0 但无哨兵）——基础设施/权限故障不该触发换名重试
+  assert.equal(lib.isTaskIdConflict({ failed: false, code: 1, stdout: "mkdir: cannot create", stderr: "Permission denied" }), false);
+  // 停：code===0（启动成功）——即使用户命令回显了哨兵字样也不得重试（防伪造哨兵造成死循环）
+  assert.equal(lib.isTaskIdConflict({ failed: false, code: 0, stdout: "echo E_EXISTS; echo started", stderr: "" }), false);
+  // 停：r.failed=true（ssh 本身失败/超时）——即使 stderr 含哨兵（超时时远端状态未知，重试无判据）
+  assert.equal(lib.isTaskIdConflict({ failed: true, code: -1, stdout: "", stderr: "E_EXISTS 任务 id 冲突" }), false);
+  // 停：空输出/缺字段/非对象对抗——一律不重试，走正常失败上抛路径（不抛 TypeError）
+  assert.equal(lib.isTaskIdConflict({ failed: false, code: 1, stdout: "", stderr: "" }), false);
+  assert.equal(lib.isTaskIdConflict({ failed: false, code: 1 }), false);
+  assert.equal(lib.isTaskIdConflict({}), false);
+  assert.equal(lib.isTaskIdConflict(undefined), false);
+  assert.equal(lib.isTaskIdConflict(null), false);
+  // 两端同源：判定与 taskStartCommand 产物引用同一哨兵常量（协议值，改任一侧必核对另一侧）
+  assert.ok(lib.taskStartCommand("t1", "x").includes("E_EXISTS 任务 id 冲突"));
+  assert.equal(lib.TASK_ID_CONFLICT_MARK, "E_EXISTS");
+});
+
 test("makeTaskId：清洗、8 位随机熵、批量无碰撞", () => {
   const id = lib.makeTaskId("my build/v2");
   assert.match(id, /^[A-Za-z0-9._-]+$/);

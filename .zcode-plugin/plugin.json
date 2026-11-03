@@ -1,6 +1,6 @@
 {
   "name": "remote-ssh",
-  "version": "0.12.2",
+  "version": "0.12.3",
   "description": "通过 SSH 把 ZCode 的命令执行与文件操作全部转发到远程主机：MCP 提供 exec/read/write/edit/glob/grep/upload/download 远程工具，钩子拦截本地 Bash/文件工具。本地无需开发环境，远程只承担命令本身的算力。",
   "author": {
     "name": "Local developer"
