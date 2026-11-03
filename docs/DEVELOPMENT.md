@@ -39,8 +39,20 @@ docs/       架构与规范（本目录）
 - **命名**：文件 kebab-case；远程命令构建器 `xxxCommand()`；解析器 `parseXxx()`；布尔判断 `isXxx()`。
 - **注释**：模块头一句话职责；导出函数写"为什么/约束"，不写"做了什么"；中文注释允许并鼓励
   （项目默认中文语境），面向模型的工具描述必须中文。
-- **错误处理**：
-  - 服务器内远程失败一律经 `fail(prefix, r)`（自动拼 stderr + `sshErrorHint` 解读）；
+- **错误处理**（0.12.2 起错误通道统一；§11 第一项已清偿）：
+  - **工具失败**一律经 `fail()` 抛出——它是 mcp-server.mjs 内工具失败类 throw 的唯一构造出口，
+    `handleRequest` 的 catch 是唯一 isError 转换点。三种形态（产物文案均为历史形态逐字保留）：
+    `fail(message)`（本地校验/前置失败，message 已是含下一步动作的定形文案）；
+    `fail(prefix, r, config?)`（远程基础设施失败，自动拼 stderr + `sshErrorHint` 解读，传 config
+    时顺带作废 sudo 弹窗缓存）；`fail(prefix, r, config, { partialStdout, timedOut })`（exec
+    失败/超时富上下文：回带已收到的部分输出与超时指引）。
+  - **例外（观测型负结果）**：不走 throw 通道，直接 `return { text, isError: true }`——现有两处：
+    exec 的命令退出码非零（ssh 本身成功，`[exit N]` 是业务结果）、status 的连接失败（探测并报告
+    连接状况本就是 status 的职责）。判据：**工具自身承诺的事是否已完成**——完成了、只是结果为负
+    → 观测结果；没完成 → 工具失败。
+  - lib/ 的校验类构建器（`assertTaskId`、`resolveRemotePath`、`applyEditReplacement`、
+    `mergeHostFields`、walkLocal 上限）抛定形文案（单测逐字钉住），mcp-server 不包裹；
+    其 Error 同样经 catch 转换为 isError。
   - 钩子一律 fail-open：`try/catch` 兜底 `process.exit(0)`；
   - 面向 agent 的错误信息要给出**下一步动作**（"请重新 read"/"请用 task_start"），不只是描述失败。
 - **禁止**：`eval`/`new Function`、运行时 npm 依赖、在命令行字符串中拼接密码/机密、
@@ -157,20 +169,29 @@ docs/       架构与规范（本目录）
       废弃字段为现用口径（兼容别名说明除外）。
 - [ ] 改数值参数的钳制区间/默认值 → 同步 tool-defs.mjs 描述文本（登记见 §11）。
 
-## 11. 已知偏差登记（现状记录，非规范，未解决）
+## 11. 已知偏差登记（现状记录，非规范）
 
-本节只登记现状，不构成新规范，也不暗示已解决；是否收敛属待用户决策项。
+本节登记现状偏差，不构成新规范；条目内标注清偿状态的以标注为准（登记史保留备查），
+未标注的未解决，是否收敛属待用户决策项。
 
-- **错误通道三形态并存**（0.12.1 时点事实调查结论，未统一）：
+- **错误通道三形态并存**——**已解决（0.12.2，错误通道统一棒）**。
+  0.12.1 时点事实调查结论（登记史，保留）：
   1. `toolExec`：远程失败/超时时 `throw` 自组文案（含失败前已收到的部分 stdout 与超时指引），不经 `fail()`；
   2. `toolStatus`：连接失败时 `return { isError: true }`（不 throw）；
   3. 其余工具：`fail(prefix, r)` 统一 `throw`（拼 stderr + `sshErrorHint`）。
   三形态对 agent 的可见行为各异；统一需扩 `fail()` 签名（携带部分输出等额外信息）或改各处文案——待用户决策。
+  清偿说明（0.12.2）：形态 1 并入 `fail()` 扩展签名
+  `fail(prefix, r, config, { partialStdout, timedOut })`，exec 失败/超时改走 fail()，产物文案逐字不变；
+  形态 2 经定性为**观测型负结果**（status 承诺的"探测并报告"已完成）保留 `return isError`，判据写入
+  DEVELOPMENT §3 与两处代码注释，不属工具失败、不并入 throw 通道；形态 3 维持。同批把全部本地
+  校验/前置 throw 收敛到 `fail(message)` 消息定形形态，mcp-server 内工具失败类 throw 自此单一出口
+  （lib 校验构建器的定形 throw 不在包裹范围，同经 catch 转换）。等价性证据：test/ 原样未动，
+  40 tests 全绿；`grep -n "throw"` 在 mcp-server.mjs 仅剩 fail() 内部 3 个构造点。
 - **tool-defs waitMs 描述文本与实现的人工耦合**：tool-defs.mjs 中 task_result 的"0-25000，默认 20000"
   是纯文本，与 `lib/tasks.mjs` 的 `TASK_WAIT_MAX_SECONDS = 25`（构建器内秒制钳制）及 mcp-server.mjs 的
   `clamp(params.waitMs ?? 20000, 0, TASK_WAIT_MAX_SECONDS * 1000)`（毫秒钳制 + 默认值）之间没有一致性机制，
   靠人工对账；任一侧单独改动即漂移（判例见 §10 判例 4）。
-- **task_start 换 id 重试路径无集成验证**（scripts/mcp-server.mjs:429-439）：撞 id（远程排他 mkdir 回显
+- **task_start 换 id 重试路径无集成验证**（scripts/mcp-server.mjs:454-461）：撞 id（远程排他 mkdir 回显
   E_EXISTS 哨兵）后 3 次换 id 重试的消费端循环无集成测试——构建器侧已有单测（哨兵产物 unit.test.mjs:147、
   id 熵 :157），重试/耗尽分支本身未被覆盖，因撞 id 需真实主机并行提交才能构造。
   触发条件：有真实 ssh 主机时补集成验证。

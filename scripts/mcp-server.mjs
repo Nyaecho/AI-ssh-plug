@@ -25,9 +25,10 @@ const serverInfo = { name: manifest.name, version: manifest.version };
 
 function requireActiveConfig() {
   const { path: configPath, config, error } = resolveConfig(process.cwd());
-  if (error) throw new Error(error);
+  // 前置失败统一走错误通道（fail() 单一出口）：error 来自 resolveConfig 的定形文案（如"不是合法 JSON"）
+  if (error) fail(error);
   if (!isActive(config)) {
-    throw new Error(
+    fail(
       `尚未配置远程工作区。请用 /remote-setup <host> [root] 配置` +
       `（或手动创建 ${configPath ?? `<workspace>/.zcode/${CONFIG_BASENAME}`}，内容如 {"host":"myserver","root":"/home/me/project"}）`,
     );
@@ -37,17 +38,39 @@ function requireActiveConfig() {
 
 // 工具级配置解析：默认主机 + 可选命名档案（params.profile）+ 弹窗缓存密码注入。
 // 单点包裹，所有需要 sudo 的原语（composeExec/put/get/{{SUDO_PASS}}）自动获得有效密码。
+// 前置失败同样经统一错误通道：requireActiveConfig 内 fail()；未知档案由 lib resolveProfileConfig
+// 定形抛出（与 fail() 同经 handleRequest catch 转换为 isError）。
 function requireToolConfig(params) {
   const { configPath, config } = requireActiveConfig();
   return { configPath, config: effectiveSudoConfig(resolveProfileConfig(config, params?.profile)) };
 }
 
-// 统一错误出口：拼接 stderr 与常见 ssh/sudo 错误的解读提示；
-// 传入 config 时顺带识别 sudo 认证失败并作废弹窗缓存（下次自动重新弹窗）
-function fail(prefix, r, config) {
+// 统一错误出口（0.12.2 错误通道统一，DEVELOPMENT §3）：mcp-server 内"工具失败"类 throw 的唯一
+// 构造点，handleRequest 的 catch 是唯一 isError 转换点。三种形态的产物文案均为历史形态逐字保留
+// （文案是 agent 的行为面，集成测试钉住关键片段，改字即行为变更）：
+//  1. fail(message)                    —— 本地校验/前置失败：message 已是面向 agent 的定形完整文案
+//                                         （含下一步动作），不拼 stderr/hint；
+//  2. fail(prefix, r[, config])        —— 远程基础设施失败：`${prefix}：stderr（或 exit N）` +
+//                                         sshErrorHint 解读；传 config 时顺带识别 sudo 认证失败
+//                                         并作废弹窗缓存（下次自动重新弹窗）；
+//  3. fail(prefix, r, config, extra)   —— exec 失败/超时的富上下文形态：prefix 独立成行，依次
+//                                         可选回带 [失败/超时前已收到的 stdout]、stderr、提示与
+//                                         超时指引（长任务改 task_start）。
+// extra 给出 partialStdout / timedOut 任一键即走形态 3（exec 失败路径两键恒传，分支确定）。
+function fail(prefix, r, config, extra = {}) {
+  if (r === undefined) throw new Error(prefix);
   if (config) invalidateSudoCacheOn(config, r.stderr);
-  const detail = (r.stderr ?? "").trim() || `exit ${r.code}`;
   const hint = sshErrorHint(r.stderr);
+  if (extra.partialStdout !== undefined || extra.timedOut !== undefined) {
+    const parts = [prefix];
+    if (extra.partialStdout) parts.push(`[失败/超时前已收到的 stdout]\n${extra.partialStdout}`);
+    const errText = (r.stderr ?? "").trim();
+    if (errText) parts.push(errText);
+    if (hint) parts.push(hint);
+    if (extra.timedOut) parts.push("命令超时未结束（远程进程可能仍在跑）。长任务请改用 task_start 后台执行。");
+    throw new Error(parts.join("\n"));
+  }
+  const detail = (r.stderr ?? "").trim() || `exit ${r.code}`;
   throw new Error(`${prefix}：${detail}${hint ? `\n${hint}` : ""}`);
 }
 
@@ -100,17 +123,13 @@ async function toolExec(params) {
     inputDelayMs: composed.pty && composed.input ? 400 : 0,
   });
   if (r.failed) {
-    invalidateSudoCacheOn(config, r.stderr);
+    // 基础设施失败（ssh 失败/超时）→ 统一走 fail() 富上下文形态；sudo 缓存作废由 fail(config) 承担
     // 失败/超时也要带回已收到的部分输出——长任务的完整结果请改用后台任务（task_start）
-    const parts = ["ssh 执行失败："];
-    if (r.stdout) parts.push(`[失败/超时前已收到的 stdout]\n${r.stdout}`);
-    const errText = (r.stderr ?? "").trim();
-    if (errText) parts.push(errText);
-    const hint = sshErrorHint(r.stderr);
-    if (hint) parts.push(hint);
-    if (r.timedOut) parts.push("命令超时未结束（远程进程可能仍在跑）。长任务请改用 task_start 后台执行。");
-    throw new Error(parts.join("\n"));
+    fail("ssh 执行失败：", r, config, { partialStdout: r.stdout, timedOut: r.timedOut });
   }
+  // 观测型负结果（判据见 DEVELOPMENT §3）：ssh 本身成功执行，工具承诺的"执行命令并带回输出"
+  // 已完成；退出码非零是远端命令的业务结果，由 agent 依据 [exit N] 解读——不是工具失败，
+  // 不并入 fail() throw 通道（与 status 的连接失败同判据）。
   const parts = [`[exit ${r.code}]`];
   if (r.stdout) parts.push(r.stdout);
   if (r.stderr) parts.push(`[stderr]\n${r.stderr}`);
@@ -124,7 +143,7 @@ async function toolRead(params) {
   const r = await sshRun(config, readTextCommand(file, { offset: params.offset, limit: params.limit }));
   if (r.failed || r.code !== 0) fail(`读取 ${file} 失败`, r, config);
   if (r.stdout.includes("\0")) {
-    throw new Error(`${file} 是二进制文件，read 工具不支持；可用 exec 配合 xxd/file 等命令查看`);
+    fail(`${file} 是二进制文件，read 工具不支持；可用 exec 配合 xxd/file 等命令查看`);
   }
   let text = r.stdout;
   if (params.limit !== undefined) {
@@ -149,11 +168,11 @@ async function readEditableFile(config, file) {
   const r = await sshRun(config, catWithCksumCommand(file));
   if (r.failed || r.code !== 0) fail(`读取 ${file} 失败`, r, config);
   if (r.truncated) {
-    throw new Error(`${file} 超过 ${MAX_STREAM_BYTES} 字节，edit 工具出于安全不再整体改写；请用 exec + sed/ed 等方式编辑`);
+    fail(`${file} 超过 ${MAX_STREAM_BYTES} 字节，edit 工具出于安全不再整体改写；请用 exec + sed/ed 等方式编辑`);
   }
   const { content, cksum } = splitCksum(r.stdout);
   if (content.includes("\0")) {
-    throw new Error(`${file} 是二进制文件，不支持 edit`);
+    fail(`${file} 是二进制文件，不支持 edit`);
   }
   return { content, cksum };
 }
@@ -162,7 +181,7 @@ async function toolEdit(params) {
   const { config } = requireToolConfig(params);
   const file = resolveRemotePath(config, params.path);
   if (params.old_string === params.new_string) {
-    throw new Error("old_string 与 new_string 相同，无需编辑");
+    fail("old_string 与 new_string 相同，无需编辑");
   }
   const { content, cksum } = await readEditableFile(config, file);
   // 查找/计数/替换算法下沉在 lib/remote-fs.mjs applyEditReplacement（异常文案逐字钉住）
@@ -172,7 +191,7 @@ async function toolEdit(params) {
     : putFileCommand(config, file, next);
   const w = await sshRun(config, put.command, { input: put.input });
   if (w.code === CONFLICT_EXIT_CODE) {
-    throw new Error(`并发冲突：${file} 在读取后被其他会话/子代理修改，本次编辑未写入。请重新 read 最新内容后重试`);
+    fail(`并发冲突：${file} 在读取后被其他会话/子代理修改，本次编辑未写入。请重新 read 最新内容后重试`);
   }
   if (w.failed || w.code !== 0) fail(`写回 ${file} 失败`, w, config);
   return { text: `已在 ${file} 中替换 ${params.replace_all === true ? count : 1} 处并写回`, isError: false };
@@ -244,6 +263,9 @@ async function toolStatus() {
   const latency = Date.now() - started;
   if (r.failed || r.code !== 0) {
     const hint = sshErrorHint(r.stderr);
+    // 观测型负结果（判据见 DEVELOPMENT §3）：status 的职责就是探测并报告连接状况，连接失败
+    // 是被成功观测到的事实（附排查指引），不是工具执行失败——保留 return isError，
+    // 不并入 fail() throw 通道（与 exec 退出码非零同判据）。
     return {
       text: `${header}\n${summary}\n连接失败（${latency}ms）：${(r.stderr ?? "").trim() || `exit ${r.code}`}` +
         `${hint ? `\n${hint}` : ""}\n排查：1) 本机能否 ssh ${shQuote(config.host)} 免密登录（仅支持密钥/agent 认证） 2) ~/.ssh/config 是否配置了该主机`,
@@ -260,9 +282,9 @@ async function toolStatus() {
 
 // 删除命名档案分支：档案不存在时报出剩余名单，删空 hosts 段时顺带移除该键
 function removeProfileEntry(old, name, target) {
-  if (!isActive(old)) throw new Error("尚无有效配置，无法删除档案");
+  if (!isActive(old)) fail("尚无有效配置，无法删除档案");
   if (!old.hosts?.[name]) {
-    throw new Error(`配置中没有主机档案 ${name}（现有：${Object.keys(old.hosts ?? {}).join("、") || "无"}）`);
+    fail(`配置中没有主机档案 ${name}（现有：${Object.keys(old.hosts ?? {}).join("、") || "无"}）`);
   }
   const next = { ...old, hosts: { ...old.hosts } };
   delete next.hosts[name];
@@ -274,8 +296,8 @@ function removeProfileEntry(old, name, target) {
 // 增改命名档案分支：档案名校验后写入 hosts[name]，字段未提供的沿用旧值（mergeHostFields）
 function saveProfileEntry(old, params, target) {
   const name = params.profile.trim();
-  if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) throw new Error("档案名仅限字母/数字/_/-（≤32 字符）");
-  if (!isActive(old)) throw new Error("请先用 /remote-setup 配置默认主机，再添加多主机档案");
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) fail("档案名仅限字母/数字/_/-（≤32 字符）");
+  if (!isActive(old)) fail("请先用 /remote-setup 配置默认主机，再添加多主机档案");
   const entry = mergeHostFields(params, old.hosts?.[name] ?? {});
   const next = { ...old, hosts: { ...(old.hosts ?? {}), [name]: entry } };
   saveConfig(target, next);
@@ -324,16 +346,16 @@ const DOWNLOAD_MAX_FILES = 1000;
 async function toolUpload(params) {
   const { config } = requireToolConfig(params);
   if (typeof params.localPath !== "string" || params.localPath.trim() === "") {
-    throw new Error("缺少 localPath（本机源路径）");
+    fail("缺少 localPath（本机源路径）");
   }
   const localAbs = path.resolve(params.localPath);
   const st = statSync(localAbs, { throwIfNoEntry: false });
-  if (!st) throw new Error(`本机路径不存在：${localAbs}（localPath 是本机路径，如 E:\\dir\\file.zip）`);
+  if (!st) fail(`本机路径不存在：${localAbs}（localPath 是本机路径，如 E:\\dir\\file.zip）`);
   const remoteTarget = resolveRemotePath(config, params.remotePath);
 
   if (st.isDirectory()) {
     if (params.recursive !== true) {
-      throw new Error(`${localAbs} 是目录；整目录上传请加 recursive: true，remotePath 为远程目标目录`);
+      fail(`${localAbs} 是目录；整目录上传请加 recursive: true，remotePath 为远程目标目录`);
     }
     const files = walkLocal(localAbs);
     let bytes = 0;
@@ -347,7 +369,7 @@ async function toolUpload(params) {
   }
 
   if (st.size > MAX_RAW_BYTES) {
-    throw new Error(`文件超过 ${MAX_RAW_BYTES} 字节上限，请先压缩或分卷`);
+    fail(`文件超过 ${MAX_RAW_BYTES} 字节上限，请先压缩或分卷`);
   }
   const content = readFileSync(localAbs);
   const put = putFileCommand(config, remoteTarget, content, { executable: params.executable === true });
@@ -365,7 +387,7 @@ async function downloadDirectory(config, remoteTarget, localAbs) {
   const files = list.stdout.split("\n")
     .filter((l) => l !== "")
     .map((l) => (l.startsWith(prefix) ? l.slice(prefix.length) : l));
-  if (files.length > DOWNLOAD_MAX_FILES) throw new Error(`远程目录文件数 ${files.length} 超过 ${DOWNLOAD_MAX_FILES} 上限，请分目录拉取或先压缩`);
+  if (files.length > DOWNLOAD_MAX_FILES) fail(`远程目录文件数 ${files.length} 超过 ${DOWNLOAD_MAX_FILES} 上限，请分目录拉取或先压缩`);
   let bytes = 0;
   for (const rel of files) {
     const get = getFileCommand(config, remoteJoin(remoteTarget, rel));
@@ -387,11 +409,11 @@ async function downloadSingleFile(config, remoteTarget, localAbs) {
   const r = await sshRun(config, get.command, { input: get.input, raw: true, timeoutMs: TRANSFER_TIMEOUT_MS });
   if (r.failed || r.code !== 0) {
     if (/is a directory/i.test(r.stderr)) {
-      throw new Error(`${remoteTarget} 是远程目录；整目录下载请加 recursive: true`);
+      fail(`${remoteTarget} 是远程目录；整目录下载请加 recursive: true`);
     }
     fail("下载失败", r, config);
   }
-  if (r.truncated) throw new Error(`文件超过 ${MAX_RAW_BYTES} 字节上限`);
+  if (r.truncated) fail(`文件超过 ${MAX_RAW_BYTES} 字节上限`);
   mkdirSync(path.dirname(localAbs), { recursive: true });
   writeFileSync(localAbs, r.stdoutBuf);
   return { text: `已下载 ${remoteTarget} → ${localAbs}（${r.stdoutBuf.length} 字节）`, isError: false };
@@ -400,7 +422,7 @@ async function downloadSingleFile(config, remoteTarget, localAbs) {
 async function toolDownload(params) {
   const { config } = requireToolConfig(params);
   if (typeof params.localPath !== "string" || params.localPath.trim() === "") {
-    throw new Error("缺少 localPath（本机目标路径）");
+    fail("缺少 localPath（本机目标路径）");
   }
   const remoteTarget = resolveRemotePath(config, params.remotePath);
   const localAbs = path.resolve(params.localPath);
@@ -416,7 +438,7 @@ async function toolDownload(params) {
 async function toolTaskStart(params) {
   const { config } = requireToolConfig(params);
   if (typeof params.command !== "string" || params.command.trim() === "") {
-    throw new Error("缺少 command");
+    fail("缺少 command");
   }
   let command = params.command;
   const pass = readSudoPass(config);
@@ -436,7 +458,7 @@ async function toolTaskStart(params) {
     if (r.failed || r.code === 0 || !(r.stdout + r.stderr).includes(TASK_ID_CONFLICT_MARK)) break;
     r = null;
   }
-  if (r === null) throw new Error("任务 id 连续冲突（极小概率），请重试 task_start");
+  if (r === null) fail("任务 id 连续冲突（极小概率），请重试 task_start");
   if (r.failed || r.code !== 0) fail(`启动任务失败`, r);
   return {
     text: `任务 ${id} 已后台启动（脱离会话运行）。\n${watchInstruction(id, config.host)}` +
@@ -538,6 +560,10 @@ async function handleRequest(msg) {
       const { text, isError } = await handler(msg.params?.arguments ?? {});
       respond(msg.id, { result: { content: [{ type: "text", text }], isError: Boolean(isError) } });
     } catch (err) {
+      // 唯一 isError 转换点：所有"工具失败"类 throw（fail() 的三种形态 + lib 校验构建器的定形
+      // Error，如 assertTaskId/resolveRemotePath/applyEditReplacement）在此统一转为 isError 回执。
+      // 观测型负结果不经本路径（toolExec 退出码非零、status 连接失败直接 return isError）；
+      // 未知工具在上方分发层直接回 isError（无 handler 可执行，不涉及异常通道）。
       respond(msg.id, { result: { content: [{ type: "text", text: err.message }], isError: true } });
     }
   } else {
