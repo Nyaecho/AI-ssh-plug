@@ -522,13 +522,18 @@ test("applyEditReplacement：首处/全替换、$ 模式语义、唯一性与空
 
 // ---------- 棒7（0.13.0）：sudo 弹窗密码验证（whoami 探针） ----------
 
-test("sudoVerifyCommand：探针复用 SUDO_RUN 形态、密码走 stdin 不进命令行", () => {
-  // 产物全串钉住：-S（stdin 读密码）+ -p ''（静默提示符）与 composeExec 前奏/文件原语同源
-  assert.equal(lib.sudoVerifyCommand(), "command sudo -S -p '' whoami");
-  assert.equal(lib.sudoVerifyCommand(), `${lib.SUDO_RUN} whoami`);
+test("sudoVerifyCommand：探针复用 SUDO_RUN 形态、LC_ALL=C locale 免疫、密码走 stdin 不进命令行", () => {
+  // 产物全串钉住：子 shell 内 LC_ALL=C（sudo 报错恒为英文，isSudoAuthFailure 分类与远程 locale
+  // 无关——0.14.0 清偿"非英语 locale 局限"）+ -S（stdin 读密码）+ -p ''（静默提示符）与
+  // composeExec 前奏/文件原语同源；子 shell 退出码原样传播（POSIX sh/bash/dash 已本地验证）
+  assert.equal(lib.sudoVerifyCommand(), "( export LC_ALL=C; command sudo -S -p '' whoami )");
+  assert.equal(lib.sudoVerifyCommand(), `( export LC_ALL=C; ${lib.SUDO_RUN} whoami )`);
   // 安全不变量 1：构建器无任何参数入口——产物中不存在密码占位符/拼接点（密码只经 stdin 首行）
   assert.ok(!lib.sudoVerifyCommand().includes("{{SUDO_PASS}}"));
   assert.ok(!lib.sudoVerifyCommand().includes("sudoPass"));
+  // locale 免疫产物形态：LC_ALL=C 在场且包住 sudo（无动态值、无引号转义歧义）
+  assert.ok(lib.sudoVerifyCommand().startsWith("( export LC_ALL=C;"));
+  assert.ok(lib.sudoVerifyCommand().endsWith(")"));
 });
 
 test("isSudoAuthFailure：认证失败正则族对抗矩阵（单复数 attempt、PAM 措辞、非认证错误、空值）", () => {
@@ -574,23 +579,64 @@ test("classifySudoVerifyResult：弹窗探针三态判定对抗矩阵（verified
   assert.equal(lib.classifySudoVerifyResult(undefined), "unavailable");
 });
 
-test("promptDialogScript：默认/重试两态文案（重试注明密码错误、不回显密码、占位符全替换、主机消毒）", () => {
+test("promptDialogScript：默认/note 两态文案（note 注明上次密码错误与次数、不回显密码、占位符全替换、主机消毒）", () => {
   const def = lib.promptDialogScript({ host: "devbox" });
-  const retry = lib.promptDialogScript({ host: "devbox", retry: true });
-  // 默认态：与历史弹窗文案一致（首行提权说明），不含重试提示——非验证路径行为面逐字保持
+  const note = lib.promptDialogScript({ host: "devbox", note: lib.sudoRetryNote(2) });
+  // 默认态：与历史弹窗文案一致（首行提权说明），不含失败提示——非重试路径行为面逐字保持
   assert.ok(def.includes("需要 sudo 提权"));
   assert.ok(def.includes("不写入对话或磁盘"));
   assert.ok(!def.includes("密码错误"));
-  // 重试态：注明"密码错误，请重新输入"（规格要求），主机名仍在场
-  assert.ok(retry.includes("密码错误，请重新输入"));
-  assert.ok(retry.includes("devbox"));
-  assert.ok(!retry.includes("需要 sudo 提权"));
+  // note 态：注明上次密码错误与连续次数（跨调用重试，0.14.0），主机名仍在场
+  assert.ok(note.includes("上次密码错误（第 2 次连续），请重新输入"));
+  assert.ok(note.includes("devbox"));
+  assert.ok(!note.includes("需要 sudo 提权"));
   // 占位符全部替换：不残留任何 __XXX__ 标记（残留会原样显示给用户）
-  for (const s of [def, retry]) {
-    assert.ok(!s.includes("__LABEL__") && !s.includes("__CREDMSG__") && !s.includes("__HOST__"));
+  for (const s of [def, note]) {
+    assert.ok(!s.includes("__LABEL__") && !s.includes("__CREDMSG__") && !s.includes("__NOTE__") && !s.includes("__HOST__"));
   }
   // 主机消毒：引号/空白剔除（与 sanitizeHostName 同源），不破坏 PowerShell 字符串
   const dirty = lib.promptDialogScript({ host: 'my "host" x' });
   assert.ok(!dirty.includes('"host"'));
   assert.ok(dirty.includes("myhostx"));
+  // note 防御性 scrub：note 只应来自 sudoRetryNote 产物（常量模板+计数），仍剔除会破坏
+  // PowerShell 单引号字符串/占位符单行结构的字符（单引号、反引号、换行）——防误用
+  const evil = lib.promptDialogScript({ host: "h", note: "bad'note\ntext" });
+  assert.ok(!evil.includes("bad'note"));
+  assert.ok(evil.includes("badnotetext"));
+});
+
+test("sudo 连续失败计数与 sudoRetryNote：按主机递增/成功清零/主机隔离，模板+数字防御钳制", () => {
+  const H = "unit-failcnt-a";
+  const H2 = "unit-failcnt-b";
+  lib.clearSudoAuthFailureCount(H);
+  lib.clearSudoAuthFailureCount(H2);
+  assert.equal(lib.sudoAuthFailureCount(H), 0);
+  // 递增语义：每次认证失败 +1，返回值即"第 N 次"（错误文案直接消费）
+  assert.equal(lib.recordSudoAuthFailure(H), 1);
+  assert.equal(lib.recordSudoAuthFailure(H), 2);
+  assert.equal(lib.sudoAuthFailureCount(H), 2);
+  // 按主机隔离：另一主机独立计数
+  assert.equal(lib.recordSudoAuthFailure(H2), 1);
+  assert.equal(lib.sudoAuthFailureCount(H), 2);
+  // 成功验证清零（唯一清除点）：只清目标主机
+  lib.clearSudoAuthFailureCount(H);
+  assert.equal(lib.sudoAuthFailureCount(H), 0);
+  assert.equal(lib.sudoAuthFailureCount(H2), 1);
+  // 计数与缓存互不影响（clear_sudo_cache 语义：作废缓存保留计数）
+  lib.cacheSudoPass(H, "pw", 60000);
+  lib.dropCachedSudoPass(H);
+  assert.equal(lib.getCachedSudoPass(H), null);
+  lib.recordSudoAuthFailure(H);
+  assert.equal(lib.sudoAuthFailureCount(H), 1);
+  lib.clearSudoAuthFailureCount(H);
+  lib.clearSudoAuthFailureCount(H2);
+  // sudoRetryNote：常量模板+数字（文案是给弹窗首行的提示，绝不含密码/用户输入）
+  assert.equal(lib.sudoRetryNote(3), "上次密码错误（第 3 次连续），请重新输入");
+  // 防御钳制：调用方约定只在 count>0 时使用，非法值按 1 处理（避免"第 NaN 次"类文案）
+  assert.equal(lib.sudoRetryNote(1), "上次密码错误（第 1 次连续），请重新输入");
+  assert.equal(lib.sudoRetryNote(0), "上次密码错误（第 1 次连续），请重新输入");
+  assert.equal(lib.sudoRetryNote(-2), "上次密码错误（第 1 次连续），请重新输入");
+  assert.equal(lib.sudoRetryNote(2.5), "上次密码错误（第 1 次连续），请重新输入");
+  assert.equal(lib.sudoRetryNote(NaN), "上次密码错误（第 1 次连续），请重新输入");
+  assert.equal(lib.sudoRetryNote(undefined), "上次密码错误（第 1 次连续），请重新输入");
 });

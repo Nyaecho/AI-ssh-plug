@@ -54,7 +54,7 @@ common.mjs ── 桶导出（外部唯一入口，防内部路径耦合）
  ├── sudo.mjs        exec 的 sudo 前奏 + {{SUDO_PASS}} 占位符 + 密码验证探针命令（→ config, remote-fs）
  ├── local-allow.mjs 本地白名单（localAllow/内置可视化目录）      （依赖：仅 node:path）
  ├── transfer.mjs    本地目录递归枚举 walkLocal                  （依赖：仅 node 内置）
- ├── prompt.mjs      sudo 密码本机弹窗（WinForms→CredUI 兜底）+ 探针三态判定（→ config, ssh, log）
+ ├── prompt.mjs      sudo 密码本机弹窗（WinForms→CredUI 兜底）+ 探针三态判定 + 连续失败计数（→ config, ssh, log）
  ├── probe.mjs       status 探针命令构建与输出解析               （→ remote-fs）
  ├── log.mjs         进程级诊断日志（统一 [remote-ssh] stderr 外壳）（依赖：无 import）
  ├── stdin.mjs       钩子进程 stdin 读取（fail-open）             （依赖：无 import）
@@ -76,17 +76,24 @@ common.mjs ── 桶导出（外部唯一入口，防内部路径耦合）
 ```
 参数 → [无可用密码且命令含独立 sudo] ensureSudoPass()
         └─ sudo -n true 预检（免密可用/ssh 失败 → 不弹窗不探针）
-           → 弹窗验证循环（0.13.0）：本机弹窗（lib/prompt.mjs）取密码
-             → sudoVerifyCommand 探针（lib/sudo.mjs：sudo -S whoami，密码走 stdin）
-               ├─ exit 0 → 缓存 15 分钟（按主机隔离）并放行，缓存期内不重复探针
-               ├─ 认证失败（isSudoAuthFailure）→ 不缓存，注明"密码错误"重弹（≤3 次）
-               └─ 取消/超时/连接类失败 → fail() 明确失败且不缓存（并发共享同一验证周期）
+           → 弹窗验证单发（0.14.0 快速失败）：本机弹窗（lib/prompt.mjs）取密码
+             （连续失败计数 >0 时弹窗自带"上次密码错误（第 N 次连续）"note 提示）
+             → sudoVerifyCommand 探针（lib/sudo.mjs：LC_ALL=C + sudo -S whoami，密码走 stdin）
+               ├─ exit 0 → 缓存 15 分钟（按主机隔离）+ 失败计数清零并放行，缓存期内不重复探针
+               ├─ 认证失败（isSudoAuthFailure）→ 失败计数 +1 + 作废缓存 + fail("sudo 密码错误
+               │   （第 N 次连续错误）")——单发不做调用内重试（旧 3 次循环最坏 ~99s 被宿主 ~30s
+               │   工具超时吞没，agent 端看不到报错）；重试靠跨调用：重新执行命令即重新弹窗
+               │   （弹窗 20s + 探针 5s = 25s < 宿主 30s）
+               └─ 取消/超时/连接类失败 → fail() 明确失败且不缓存不计数（并发共享同一单发周期）
      → composeExec()（lib/sudo.mjs）
         ├─ 有密码：拼 SUDO_PRELUDE（远程定义 sudo() 包装函数，先 stty -echo 再 read 密码）
         ├─ 替换 {{SUDO_PASS}} 占位符
         └─ cd root && (command)          stdin = 密码行 + 用户 stdin
      → sshRun()（lib/ssh.mjs）→ ssh → 远程 shell
      ← stdout/stderr/退出码（失败时附带已收到的部分输出 + sshErrorHint）
+
+clear_sudo_cache 工具（0.14.0）→ 纯本地作废该档案主机的弹窗密码缓存（认证失败计数保留），
+下次 sudo 重新弹窗验证——换密码后不必等 15 分钟缓存过期；不建 ssh 连接，主机不可达同样可用。
 ```
 
 ### 4.2 edit（乐观并发控制）

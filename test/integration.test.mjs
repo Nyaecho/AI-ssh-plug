@@ -84,8 +84,8 @@ test("initialize 报告清单版本；tools/list 与处理器一致", async () =
   s.send({ jsonrpc: "2.0", method: "notifications/initialized" });
   const list = await s.call("tools/list", {});
   const names = (list.msg.result?.tools ?? []).map((t) => t.name);
-  assert.equal(names.length, 16);
-  assert.ok(["exec", "task_start", "task_stop", "upload", "download", "set_config"].every((n) => names.includes(n)));
+  assert.equal(names.length, 17);
+  assert.ok(["exec", "task_start", "task_stop", "upload", "download", "set_config", "clear_sudo_cache"].every((n) => names.includes(n)));
   stop(s);
 });
 
@@ -284,6 +284,33 @@ test("workspace-context：注入远程工作区指引（会话隔离的兜底扫
   assert.match(ctx, /直接写 sudo <命令>/);
   assert.match(ctx, /run_in_background/);
   assert.ok(!ctx.includes("sec"));
+});
+
+// clear_sudo_cache（0.14.0 第 17 个工具）：纯本地进程内操作（不建 ssh 连接）——未配置走既有
+// "尚未配置"错误；配置后（主机不可达也行）清除/幂等再清均正常确认；profile 参数与其他工具
+// 一致（未知档案走既有错误）。缓存与失败计数是两套状态：清缓存不清计数（单测钉住语义）。
+test("clear_sudo_cache：未配置报错、配置后清除确认、幂等、未知档案、不可达主机可用", async () => {
+  const ws = freshWs("t-clearcache");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-clearcache.json") });
+  try {
+    const nc = await s.call("tools/call", { name: "clear_sudo_cache", arguments: {} });
+    assert.ok(nc.msg.result?.isError === true);
+    assert.match(nc.msg.result?.content?.[0]?.text ?? "", /尚未配置/);
+    await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/tmp/p" } });
+    // 配置后：清除确认（无论此前是否有缓存——无缓存可清也正常确认，回执区分两种情形但都成功）
+    const c1 = await s.call("tools/call", { name: "clear_sudo_cache", arguments: {} });
+    assert.ok(c1.msg.result?.isError === false);
+    assert.match(c1.msg.result?.content?.[0]?.text ?? "", /已清除|没有可清除/);
+    assert.match(c1.msg.result?.content?.[0]?.text ?? "", /nonexistent\.invalid/);
+    // 幂等：再清一次仍成功
+    const c2 = await s.call("tools/call", { name: "clear_sudo_cache", arguments: {} });
+    assert.ok(c2.msg.result?.isError === false);
+    // profile 参数与其他工具一致：未知档案走既有错误文案
+    const bad = await s.call("tools/call", { name: "clear_sudo_cache", arguments: { profile: "staging" } });
+    assert.match(bad.msg.result?.content?.[0]?.text ?? "", /未知主机档案「staging」/);
+  } finally {
+    stop(s);
+  }
 });
 
 // 0.13.0 弹窗密码验证（whoami 探针）的可达路径守卫：测试套件绝不允许真弹 PowerShell 窗

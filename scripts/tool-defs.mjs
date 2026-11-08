@@ -220,6 +220,14 @@ const RAW_TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    name: "clear_sudo_cache",
+    description:
+      `主动清除本机内存中的 sudo 密码缓存（${PROMPT_CACHE_MS / 60000} 分钟缓存期提前失效）。` +
+      "适用时机：远程已更换 sudo 密码、怀疑缓存的密码已失效、或想让下次 sudo 命令重新弹窗验证时调用。" +
+      "仅清除弹窗密码缓存，不影响配置文件/环境变量中的 sudoPass；认证失败计数保留（诊断信息，成功验证后清零）；无缓存可清也会正常确认。",
+    inputSchema: { type: "object", properties: {} },
+  },
 ];
 
 // 导出前给全部远程工具注入 profile 参数（status 展示全部档案、set_config 自带 profile 语义，均排除）

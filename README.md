@@ -17,7 +17,8 @@ ZCode（本地）
   `exec`（=Bash）、`read`（=Read）、`write`（=Write）、`edit`（=Edit，精确字符串替换）、
   `glob`（=Glob）、`grep`（=Grep，优先 rg、回退 grep -rnE）、`list`（ls -la）、
   `upload`/`download`（本机⇄远程互传）、
-  `status`（配置 + 连接测试）、`set_config`（写配置）；另有 5 个后台任务工具
+  `status`（配置 + 连接测试）、`set_config`（写配置）、`clear_sudo_cache`（主动清除 sudo 密码缓存，见「sudo 提权」一节）；
+  另有 5 个后台任务工具
   `task_start`/`task_result`/`task_logs`/`task_list`/`task_stop`（见「后台任务」一节）。
 - **钩子**：`PreToolUse` 在远程专用模式（`mode: "remote"`）时 deny 本地文件/命令工具（deny 理由里给出对应远程工具名）；
   `SessionStart` / `UserPromptSubmit` 注入远程工作区上下文，让模型从一开始就走远程工具。
@@ -129,13 +130,21 @@ CI 任务选不同默认；档案名不存在时忽略该变量。sudo 弹窗缓
 
 **不配置密码也可以**（Windows）：`sudoPrompt` 默认开启——exec 遇到 `sudo` 命令且没有可用密码时，
 先做一次 `sudo -n true` 预检（免密可用/连接失败都不弹窗），确需密码就弹出**本机掩码输入框**；
-输入的密码先用 `sudo -S whoami` 探针**验证，验证通过才放行并缓存**（密码全程只经 ssh stdin）。
-**密码输错会立即重新弹窗**并注明"密码错误，请重新输入"（最多 3 次，避免连续失败触发账户锁定）；
+输入的密码先用探针（强制 `LC_ALL=C` 的 `sudo -S whoami`，报错恒为英文，分类与远程 locale 无关）
+**验证，验证通过才放行并缓存**（密码全程只经 ssh stdin）。
+**密码输错会立即明确报错**：`sudo 密码错误（第 N 次连续错误）`——单次调用内不重试（旧版调用内
+重试循环最坏 ~99s 会被宿主 ~30s 工具超时吞没，用户端看不到任何报错；0.14.0 改快速失败）。
+重试发生在**跨调用**：直接重新执行命令即会重新弹窗，且弹窗首行自带"上次密码错误（第 N 次连续），
+请重新输入"提示（连续失败计数只存在 MCP 服务器进程内存，成功验证即清零；连续多次错误可能触发
+服务器账户锁定如 pam_faillock，请核对密码或改用 sudoPass / NOPASSWD）。
 取消/超时则本次命令明确失败并给出下一步指引；连接类失败不算密码错，按普通错误上报。
 验证通过的密码只缓存在 MCP 服务器进程内存里 15 分钟（sudo 时间戳语义），到期或重启进程即失效，
 缓存期内不再重复探针；同样只经 ssh stdin 注入，不落盘、不进对话。**缓存密码对全部提权路径生效**
 （exec、root-only 写入/上传/下载、`{{SUDO_PASS}}` 替换）；缓存过期后若密码已失效，认证失败会作废
 缓存并在下次调用自动重新弹窗。
+**换密码后不必等缓存过期**：调用 `clear_sudo_cache` 工具（可带 `profile`）立即作废该主机的弹窗
+密码缓存，下次 sudo 命令将重新弹窗验证；不影响配置文件/环境变量中的 `sudoPass`（无缓存可清也
+正常确认；认证失败计数保留不清，它是诊断信息，成功验证才清零）。
 注意：弹窗验证只覆盖**前台 exec**；后台任务与 root-only 互传仍需预配置 `sudoPass`/NOPASSWD。
 配置 `sudoPass`（或环境变量）的密码不走弹窗验证——该路径没有交互点，行为与 0.12.x 一致。
 
@@ -252,9 +261,11 @@ CI 任务选不同默认；档案名不存在时忽略该变量。sudo 弹窗缓
 - **sudo 密码**：落盘于配置文件时是明文（已尽力 chmod 600）；`enforce=false` 期间本地 Read 可以读到该文件，
   请自行权衡；最安全是 sudoers NOPASSWD 或环境变量。`pty:true` 与 sudo 密码同用时插件会延迟发送 stdin
   并在远程关闭回显，但极端时序下仍有回显风险，建议该组合改用 NOPASSWD。
-  sudo 弹窗路径（Windows 未配置密码时）输错密码会被 whoami 探针立即发现并重弹（最多 3 次，
-  避免触发 pam_faillock 锁账户）；配置 sudoPass 路径不做验证，密码输错时工具错误信息会带明确提示
-  并要求停止重试；主机指纹变化（服务器重装）也会给出 `ssh-keygen -R` 的处理指引。
+  sudo 弹窗路径（Windows 未配置密码时）输错密码会被探针立即发现并明确报错（"第 N 次连续错误"
+  计数，重新执行命令即重新弹窗并自带失败提示；连续多次错误可能触发 pam_faillock 锁账户，请核对
+  密码）；换密码后可调用 `clear_sudo_cache` 立即作废弹窗缓存；配置 sudoPass 路径不做验证，密码
+  输错时工具错误信息会带明确提示并要求停止重试；主机指纹变化（服务器重装）也会给出
+  `ssh-keygen -R` 的处理指引。
 - **性能**：每次工具调用建立一个 ssh 连接（Windows 的 OpenSSH 不支持连接复用）；局域网延迟约 100-300ms/次，跨公网会更高。grep/glob 大仓库时远程 rg 会明显更快。
 - **并发与超时**：MCP 服务器并发处理工具调用（慢命令不会阻塞其他调用）；宿主对单次工具调用约 30s 超时，
   超过的大文件互传可能被宿主报超时但传输会在服务器侧继续完成，之后可用远程 `ls -la` 校验大小后重试。
@@ -294,7 +305,7 @@ lib/sudo.mjs                exec 的 sudo 前奏、{{SUDO_PASS}} 占位符与密
 lib/local-allow.mjs         本地白名单（localAllow / 内置可视化目录）
 lib/transfer.mjs            本地目录递归枚举（walkLocal）
 lib/tasks.mjs               远程后台任务（task_start/list/logs/result/stop + 完成通知扫描/格式化）
-lib/prompt.mjs              sudo 密码本机弹窗（Windows 掩码输入）+ 弹窗密码缓存/有效密码解析/探针三态判定
+lib/prompt.mjs              sudo 密码本机弹窗（Windows 掩码输入）+ 弹窗密码缓存/连续失败计数/有效密码解析/探针三态判定
 lib/probe.mjs               status 主机探测（探针命令构建与输出解析）
 lib/log.mjs                 进程级诊断日志（统一 [remote-ssh] stderr 外壳）
 lib/stdin.mjs               钩子进程 stdin 读取（两钩子共用，fail-open）
