@@ -49,12 +49,12 @@
 common.mjs ── 桶导出（外部唯一入口，防内部路径耦合）
  ├── config.mjs      配置发现/解析/档案合并/原子保存 + sudo 密码来源（依赖：仅 node 内置）
  ├── format.mjs      截断标记/数值区间钳制等共享纯函数             （依赖：无 import）
- ├── ssh.mjs         唯一的 ssh 执行器 + 错误解读 sshErrorHint   （→ format）
+ ├── ssh.mjs         唯一的 ssh 执行器 + 错误解读 sshErrorHint + sudo 认证失败判定（→ format）
  ├── remote-fs.mjs   远程路径/引用/文件原语(put/get/find)/简报/并发指纹 （→ config, ssh）
- ├── sudo.mjs        exec 的 sudo 前奏 + {{SUDO_PASS}} 占位符     （→ config, remote-fs）
+ ├── sudo.mjs        exec 的 sudo 前奏 + {{SUDO_PASS}} 占位符 + 密码验证探针命令（→ config, remote-fs）
  ├── local-allow.mjs 本地白名单（localAllow/内置可视化目录）      （依赖：仅 node:path）
  ├── transfer.mjs    本地目录递归枚举 walkLocal                  （依赖：仅 node 内置）
- ├── prompt.mjs      sudo 密码本机弹窗（WinForms→CredUI 兜底）   （→ config, ssh, log）
+ ├── prompt.mjs      sudo 密码本机弹窗（WinForms→CredUI 兜底）+ 探针三态判定（→ config, ssh, log）
  ├── probe.mjs       status 探针命令构建与输出解析               （→ remote-fs）
  ├── log.mjs         进程级诊断日志（统一 [remote-ssh] stderr 外壳）（依赖：无 import）
  ├── stdin.mjs       钩子进程 stdin 读取（fail-open）             （依赖：无 import）
@@ -72,11 +72,15 @@ common.mjs ── 桶导出（外部唯一入口，防内部路径耦合）
 
 ## 4. 关键数据流
 
-### 4.1 exec（含 sudo 与密码弹窗）
+### 4.1 exec（含 sudo 与密码弹窗验证）
 ```
 参数 → [无可用密码且命令含独立 sudo] ensureSudoPass()
-        └─ sudo -n true 预检（免密可用/ssh 失败 → 不弹窗）→ 本机弹窗（lib/prompt.mjs）
-           → 密码存服务器内存 15 分钟（按主机隔离，并发共享单弹窗）
+        └─ sudo -n true 预检（免密可用/ssh 失败 → 不弹窗不探针）
+           → 弹窗验证循环（0.13.0）：本机弹窗（lib/prompt.mjs）取密码
+             → sudoVerifyCommand 探针（lib/sudo.mjs：sudo -S whoami，密码走 stdin）
+               ├─ exit 0 → 缓存 15 分钟（按主机隔离）并放行，缓存期内不重复探针
+               ├─ 认证失败（isSudoAuthFailure）→ 不缓存，注明"密码错误"重弹（≤3 次）
+               └─ 取消/超时/连接类失败 → fail() 明确失败且不缓存（并发共享同一验证周期）
      → composeExec()（lib/sudo.mjs）
         ├─ 有密码：拼 SUDO_PRELUDE（远程定义 sudo() 包装函数，先 stty -echo 再 read 密码）
         ├─ 替换 {{SUDO_PASS}} 占位符

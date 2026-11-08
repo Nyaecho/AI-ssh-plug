@@ -7,15 +7,18 @@ import path from "node:path";
 import {
   CONFIG_BASENAME, CONFLICT_EXIT_CODE, FAST_CONNECT_TIMEOUT, MAX_RAW_BYTES, MAX_STREAM_BYTES,
   TASK_RESULT_DEFAULT_WAIT_MS, TASK_WAIT_MAX_SECONDS, applyEditReplacement, cacheSudoPass,
-  catWithCksumCommand, cdPrefix, chmodIfSecret, clamp, composeExec, configCandidates,
+  catWithCksumCommand, cdPrefix, chmodIfSecret, classifySudoVerifyResult, clamp, composeExec,
+  configCandidates,
   dropCachedSudoPass, effectiveSudoConfig, effectiveSudoPass, findFilesCommand, getFileCommand,
-  GREP_DEFAULT_MAX_RESULTS, grepCommand, isActive, isPromptSupported, isTaskIdConflict, logDiag,
+  GREP_DEFAULT_MAX_RESULTS, grepCommand, isActive, isPromptSupported, isSudoAuthFailure,
+  isTaskIdConflict, logDiag,
   makeTaskId, maskedHostSummary,
   mergeHostFields, parseGlobMatches, parseStatusWarnings, parseTaskList, promptLocalPassword,
   putFileCommand, putFileIfUnchangedCommand, readSudoPass, readTextCommand, remoteJoin,
   resolveConfig, resolveMode, resolveProfileConfig, resolveRemotePath, saveConfig,
   shouldPromptForSudo, shQuote, splitCksum, sshErrorHint, sshRun, statusProbeCommand,
-  substituteSudoPass, taskListCommand, taskLogsCommand, taskOwnerKey, taskResultCommand,
+  substituteSudoPass, sudoVerifyCommand, taskListCommand, taskLogsCommand, taskOwnerKey,
+  taskResultCommand,
   taskStartCommand, taskStopCommand, truncationNote, walkLocal, watchInstruction,
 } from "../lib/common.mjs";
 import { TOOL_DEFINITIONS as tools } from "./tool-defs.mjs";
@@ -83,10 +86,17 @@ const inFlightPrompts = new Map();
 
 // sudo -n true 预检的 ssh 超时：免密探测要快，10s 足够判定；连接超时用快速失败基线
 const SUDO_PRECHECK_TIMEOUT_MS = 10000;
+// 弹窗密码探针（sudoVerifyCommand）的 ssh 超时：与预检同预算的快速判定（0.13.0 弹窗验证）
+const SUDO_VERIFY_TIMEOUT_MS = 10000;
+// 弹窗验证的最大尝试次数（首次输入 + 2 次重输）：连续认证失败可能触发 pam_faillock 类账户锁定，
+// 重试必须封顶；耗尽后明确失败并给出下一步动作
+const SUDO_VERIFY_MAX_ATTEMPTS = 3;
 
 // 命令含独立 sudo 且无可用密码时：先 sudo -n true 预检（免密可用/网络失败都不弹窗），
-// 确需密码再弹本地输入框并写入缓存；同一主机的并发调用共享同一次弹窗。
+// 确需密码再进入弹窗验证循环（0.13.0：whoami 探针验证通过才缓存放行）；
+// 同一主机的并发调用共享同一次弹窗验证周期（inFlightPrompts 去重，周期含重试）。
 async function ensureSudoPass(config, command) {
+  // 配置/环境变量密码或 15 分钟内已验证的弹窗缓存 → 直接放行，不重复探针
   if (effectiveSudoPass(config)) return;
   if (!shouldPromptForSudo({ config, command, supported: isPromptSupported() })) return;
   const check = await sshRun(config, `${cdPrefix(config)}command sudo -n true 2>/dev/null`, {
@@ -95,18 +105,49 @@ async function ensureSudoPass(config, command) {
   });
   if (check.failed || check.code === 0) return;
   if (!inFlightPrompts.has(config.host)) {
-    inFlightPrompts.set(config.host, promptLocalPassword({ host: config.host }).then((pass) => {
+    // 共享的是完整验证周期（弹窗→探针→重试/失败判定），finally 保证失败路径也清理去重表
+    inFlightPrompts.set(config.host, acquireVerifiedSudoPass(config).finally(() => {
       inFlightPrompts.delete(config.host);
-      if (pass) cacheSudoPass(config.host, pass);
-      return pass;
     }));
   }
   await inFlightPrompts.get(config.host);
 }
 
-// sudo 认证失败（密码输错等）→ 作废该主机的弹窗缓存，下次调用自动重新弹窗
+// 弹窗验证循环（0.13.0）：取密码 → sudo -S whoami 探针（密码走 stdin 首行，与注入同通道，
+// 不进 argv）→ 密码正确才缓存放行。三态判定抽纯在 lib classifySudoVerifyResult（对抗矩阵单测）：
+// auth-failed → 不缓存、带"密码错误"提示重弹（上限 SUDO_VERIFY_MAX_ATTEMPTS 次）；
+// 取消/超时、连接类失败 → 经 fail() 明确失败且不缓存。探针 stdout（whoami 输出）不进任何回执/日志。
+async function acquireVerifiedSudoPass(config) {
+  for (let attempt = 1; attempt <= SUDO_VERIFY_MAX_ATTEMPTS; attempt++) {
+    const pass = await promptLocalPassword({ host: config.host, retry: attempt > 1 });
+    // 取消/超时：明确失败并给下一步动作（原为"按无密码执行"的暗晦失败，0.13.0 起改定形文案）
+    if (!pass) {
+      fail("sudo 密码弹窗已取消或超时，未获得密码，本次命令未执行。请重试并在弹窗中输入正确密码；若不便交互输入，可配置 sudoPass 或改用 sudoers NOPASSWD");
+    }
+    const probe = await sshRun(config, sudoVerifyCommand(), {
+      input: `${pass}\n`,
+      timeoutMs: SUDO_VERIFY_TIMEOUT_MS,
+      connectTimeout: FAST_CONNECT_TIMEOUT,
+    });
+    const verdict = classifySudoVerifyResult(probe);
+    if (verdict === "verified") {
+      cacheSudoPass(config.host, pass);
+      return pass;
+    }
+    // 连接/环境类失败：不算密码错——原样走 fail() 通道（stderr + 既有 sshErrorHint），不重弹、不缓存
+    if (verdict === "unavailable") {
+      fail("sudo 密码验证未完成（连接或环境问题，非密码错误）：", probe, config);
+    }
+    // auth-failed：不缓存，重弹（lib 弹窗文案注明"密码错误，请重新输入"，不含密码本身）
+  }
+  fail(`sudo 密码连续 ${SUDO_VERIFY_MAX_ATTEMPTS} 次验证未通过（密码错误），已停止重试以免触发账户锁定（如 pam_faillock）。请核对密码后重新执行命令，或配置 sudoPass / sudoers NOPASSWD`);
+}
+
+// sudo 认证失败（密码输错等）→ 作废该主机的弹窗缓存，下次调用自动重新弹窗。
+// 0.13.0 判定单源化到 lib isSudoAuthFailure（与弹窗探针分类器同族，补单数 attempt 形态——
+// 修复缓存密码错误时 "1 incorrect password attempt" 不作废缓存、下次不重弹的相邻缺陷）
 function invalidateSudoCacheOn(config, stderr) {
-  if (/incorrect password attempts|sudo: no password was provided|authentication failure/i.test(stderr ?? "")) {
+  if (isSudoAuthFailure(stderr)) {
     dropCachedSudoPass(config.host);
   }
 }

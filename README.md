@@ -64,7 +64,7 @@ ZCode（本地）
 | `mode` | 工作模式：`remote`（默认）拦截本地工具、纯远程专用；`collab` 本机+远程协作，本地工具放行并注入分工指引（见下节） |
 | `enforce` | 已废弃的兼容别名：`false` 等价 `mode: "collab"`，`true` 等价 `remote`；新配置请用 `mode` |
 | `sudoPass` | 可选：远程 sudo 密码（见下节）；保存时文件自动 chmod 600（POSIX 上生效），工具回执与 status 永不回显 |
-| `sudoPrompt` | 可选：未配置 sudoPass 时，exec 遇到 sudo 命令弹**本机掩码输入框**要密码（仅 Windows；密码只存内存 15 分钟），默认 `true`；环境变量 `ZCODE_REMOTE_PROMPT_DISABLED` 可整体禁用 |
+| `sudoPrompt` | 可选：未配置 sudoPass 时，exec 遇到 sudo 命令弹**本机掩码输入框**要密码（仅 Windows；输入先经 whoami 探针验证、正确才放行并缓存 15 分钟），默认 `true`；环境变量 `ZCODE_REMOTE_PROMPT_DISABLED` 可整体禁用 |
 | `localAllow` | 可选：本地放行目录数组（见「本地放行」一节）；也可用环境变量 `ZCODE_REMOTE_LOCAL_ALLOW`（`;` 分隔） |
 | `hosts` | 可选：命名主机档案表（见「多主机」一节），档案字段未设置的沿用顶层默认 |
 
@@ -128,12 +128,16 @@ CI 任务选不同默认；档案名不存在时忽略该变量。sudo 弹窗缓
 - 每条 sudo 命令自动注入；NOPASSWD 的 sudoers 也兼容（`-S` 多余但无害）。
 
 **不配置密码也可以**（Windows）：`sudoPrompt` 默认开启——exec 遇到 `sudo` 命令且没有可用密码时，
-先做一次 `sudo -n true` 预检（免密可用则直接跑），确需密码就弹出**本机掩码输入框**；
-输入后密码只缓存在 MCP 服务器进程内存里 15 分钟（sudo 时间戳语义），到期或重启进程即失效，
-同样只经 ssh stdin 注入，不落盘、不进对话。**缓存密码对全部提权路径生效**（exec、root-only
-写入/上传/下载、`{{SUDO_PASS}}` 替换）；**密码输错会在下次调用时自动重新弹窗**（认证失败即作废缓存）。
-取消/超时则按无密码执行，错误信息会给出配置指引。
-注意：弹窗只覆盖**前台 exec**；后台任务与 root-only 互传仍需预配置 `sudoPass`/NOPASSWD。
+先做一次 `sudo -n true` 预检（免密可用/连接失败都不弹窗），确需密码就弹出**本机掩码输入框**；
+输入的密码先用 `sudo -S whoami` 探针**验证，验证通过才放行并缓存**（密码全程只经 ssh stdin）。
+**密码输错会立即重新弹窗**并注明"密码错误，请重新输入"（最多 3 次，避免连续失败触发账户锁定）；
+取消/超时则本次命令明确失败并给出下一步指引；连接类失败不算密码错，按普通错误上报。
+验证通过的密码只缓存在 MCP 服务器进程内存里 15 分钟（sudo 时间戳语义），到期或重启进程即失效，
+缓存期内不再重复探针；同样只经 ssh stdin 注入，不落盘、不进对话。**缓存密码对全部提权路径生效**
+（exec、root-only 写入/上传/下载、`{{SUDO_PASS}}` 替换）；缓存过期后若密码已失效，认证失败会作废
+缓存并在下次调用自动重新弹窗。
+注意：弹窗验证只覆盖**前台 exec**；后台任务与 root-only 互传仍需预配置 `sudoPass`/NOPASSWD。
+配置 `sudoPass`（或环境变量）的密码不走弹窗验证——该路径没有交互点，行为与 0.12.x 一致。
 
 非标准位置（如某个脚本参数要密码）可用 `{{SUDO_PASS}}` 占位符，执行前会被安全替换——
 但此路径密码会进入远程进程命令行，多用户远程主机上慎用。
@@ -248,8 +252,9 @@ CI 任务选不同默认；档案名不存在时忽略该变量。sudo 弹窗缓
 - **sudo 密码**：落盘于配置文件时是明文（已尽力 chmod 600）；`enforce=false` 期间本地 Read 可以读到该文件，
   请自行权衡；最安全是 sudoers NOPASSWD 或环境变量。`pty:true` 与 sudo 密码同用时插件会延迟发送 stdin
   并在远程关闭回显，但极端时序下仍有回显风险，建议该组合改用 NOPASSWD。
-  密码输错时工具错误信息会带明确提示并要求停止重试（避免 pam_faillock 锁账户）；
-  主机指纹变化（服务器重装）也会给出 `ssh-keygen -R` 的处理指引。
+  sudo 弹窗路径（Windows 未配置密码时）输错密码会被 whoami 探针立即发现并重弹（最多 3 次，
+  避免触发 pam_faillock 锁账户）；配置 sudoPass 路径不做验证，密码输错时工具错误信息会带明确提示
+  并要求停止重试；主机指纹变化（服务器重装）也会给出 `ssh-keygen -R` 的处理指引。
 - **性能**：每次工具调用建立一个 ssh 连接（Windows 的 OpenSSH 不支持连接复用）；局域网延迟约 100-300ms/次，跨公网会更高。grep/glob 大仓库时远程 rg 会明显更快。
 - **并发与超时**：MCP 服务器并发处理工具调用（慢命令不会阻塞其他调用）；宿主对单次工具调用约 30s 超时，
   超过的大文件互传可能被宿主报超时但传输会在服务器侧继续完成，之后可用远程 `ls -la` 校验大小后重试。
@@ -285,11 +290,11 @@ lib/config.mjs              配置发现/保存 + sudo 密码来源
 lib/ssh.mjs                 ssh 执行器（文本/raw、pty、stdin 注入、错误解读）
 lib/format.mjs              共享格式化纯函数（截断标记、数值区间钳制）
 lib/remote-fs.mjs           远程路径与文件原语（put/get/find/briefing、glob）
-lib/sudo.mjs                exec 的 sudo 前奏与 {{SUDO_PASS}} 占位符
+lib/sudo.mjs                exec 的 sudo 前奏、{{SUDO_PASS}} 占位符与密码验证探针命令
 lib/local-allow.mjs         本地白名单（localAllow / 内置可视化目录）
 lib/transfer.mjs            本地目录递归枚举（walkLocal）
 lib/tasks.mjs               远程后台任务（task_start/list/logs/result/stop + 完成通知扫描/格式化）
-lib/prompt.mjs              sudo 密码本机弹窗（Windows 掩码输入）+ 弹窗密码缓存与有效密码解析
+lib/prompt.mjs              sudo 密码本机弹窗（Windows 掩码输入）+ 弹窗密码缓存/有效密码解析/探针三态判定
 lib/probe.mjs               status 主机探测（探针命令构建与输出解析）
 lib/log.mjs                 进程级诊断日志（统一 [remote-ssh] stderr 外壳）
 lib/stdin.mjs               钩子进程 stdin 读取（两钩子共用，fail-open）

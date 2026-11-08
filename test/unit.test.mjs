@@ -519,3 +519,78 @@ test("applyEditReplacement：首处/全替换、$ 模式语义、唯一性与空
   assert.deepEqual(lib.applyEditReplacement("ab", "", "X", { file: "/r/f" }), { count: 1, next: "Xab" });
   assert.deepEqual(lib.applyEditReplacement("ab", "", "X", { replaceAll: true, file: "/r/f" }), { count: 1, next: "aXb" });
 });
+
+// ---------- 棒7（0.13.0）：sudo 弹窗密码验证（whoami 探针） ----------
+
+test("sudoVerifyCommand：探针复用 SUDO_RUN 形态、密码走 stdin 不进命令行", () => {
+  // 产物全串钉住：-S（stdin 读密码）+ -p ''（静默提示符）与 composeExec 前奏/文件原语同源
+  assert.equal(lib.sudoVerifyCommand(), "command sudo -S -p '' whoami");
+  assert.equal(lib.sudoVerifyCommand(), `${lib.SUDO_RUN} whoami`);
+  // 安全不变量 1：构建器无任何参数入口——产物中不存在密码占位符/拼接点（密码只经 stdin 首行）
+  assert.ok(!lib.sudoVerifyCommand().includes("{{SUDO_PASS}}"));
+  assert.ok(!lib.sudoVerifyCommand().includes("sudoPass"));
+});
+
+test("isSudoAuthFailure：认证失败正则族对抗矩阵（单复数 attempt、PAM 措辞、非认证错误、空值）", () => {
+  // 命中：sudo 多次/单次错误尝试——1 次输错（stdin 只供一行密码）的真实输出是单数 attempt
+  // （0.13.0 补的形态：旧判定漏单数导致缓存密码错误时不作废、不重弹）
+  assert.equal(lib.isSudoAuthFailure("sudo: 3 incorrect password attempts"), true);
+  assert.equal(lib.isSudoAuthFailure("sudo: 1 incorrect password attempt"), true);
+  assert.equal(lib.isSudoAuthFailure("sudo: no password was provided"), true);
+  assert.equal(lib.isSudoAuthFailure("pam_unix(sudo:auth): authentication failure; user=x"), true);
+  // 大小写不敏感（i 标志），且多行杂讯中可命中
+  assert.equal(lib.isSudoAuthFailure("Warning: motd\nSUDO: 1 INCORRECT PASSWORD ATTEMPT\n"), true);
+  // 不命中：连接类/host key/无输入来源/sudoers 拒绝/权限类——都不算"输错密码"
+  assert.equal(lib.isSudoAuthFailure("ssh: connect to host nonexistent.invalid port 22: Connection timed out"), false);
+  assert.equal(lib.isSudoAuthFailure("Host key verification failed."), false);
+  assert.equal(lib.isSudoAuthFailure("sudo: a password is required"), false);
+  assert.equal(lib.isSudoAuthFailure("user is not in the sudoers file. This incident will be reported."), false);
+  assert.equal(lib.isSudoAuthFailure("cat: /etc/shadow: Permission denied"), false);
+  // 对抗：空串/undefined/null/形近词——一律不命中，不抛错
+  assert.equal(lib.isSudoAuthFailure(""), false);
+  assert.equal(lib.isSudoAuthFailure(undefined), false);
+  assert.equal(lib.isSudoAuthFailure(null), false);
+  assert.equal(lib.isSudoAuthFailure("incorrectpasswordattempts"), false);
+});
+
+test("classifySudoVerifyResult：弹窗探针三态判定对抗矩阵（verified/auth-failed/unavailable）", () => {
+  // verified：exit 0 即密码正确（whoami 输出内容无关，也绝不外泄）
+  assert.equal(lib.classifySudoVerifyResult({ failed: false, code: 0, stdout: "root\n", stderr: "" }), "verified");
+  assert.equal(lib.classifySudoVerifyResult({ failed: false, code: 0, stdout: "", stderr: "" }), "verified");
+  // auth-failed：已执行、非 0 退出、stderr 命中认证失败族（单复数/无密码两形态）
+  assert.equal(lib.classifySudoVerifyResult({ failed: false, code: 1, stdout: "", stderr: "sudo: 1 incorrect password attempt" }), "auth-failed");
+  assert.equal(lib.classifySudoVerifyResult({ failed: false, code: 1, stdout: "", stderr: "sudo: 3 incorrect password attempts" }), "auth-failed");
+  assert.equal(lib.classifySudoVerifyResult({ failed: false, code: 1, stdout: "", stderr: "sudo: no password was provided" }), "auth-failed");
+  // unavailable：ssh 基础设施失败——即使 stderr 恰含认证字样也不可信（超时/断连下不得判密码错误）
+  assert.equal(lib.classifySudoVerifyResult({ failed: true, code: -1, stdout: "", stderr: "sudo: 1 incorrect password attempt" }), "unavailable");
+  assert.equal(lib.classifySudoVerifyResult({ failed: true, code: -1, stderr: "ssh: connect to host x port 22: Connection refused" }), "unavailable");
+  // unavailable：已执行但非认证类（sudoers 拒绝/空 stderr/仅有退出码）
+  assert.equal(lib.classifySudoVerifyResult({ failed: false, code: 1, stderr: "user is not in the sudoers file." }), "unavailable");
+  assert.equal(lib.classifySudoVerifyResult({ failed: false, code: 1, stdout: "", stderr: "" }), "unavailable");
+  assert.equal(lib.classifySudoVerifyResult({ failed: false, code: 1 }), "unavailable");
+  // 对抗：缺字段/空对象/null/undefined 一律 unavailable（宁可不缓存也不误信密码正确，不抛错）
+  assert.equal(lib.classifySudoVerifyResult({}), "unavailable");
+  assert.equal(lib.classifySudoVerifyResult(null), "unavailable");
+  assert.equal(lib.classifySudoVerifyResult(undefined), "unavailable");
+});
+
+test("promptDialogScript：默认/重试两态文案（重试注明密码错误、不回显密码、占位符全替换、主机消毒）", () => {
+  const def = lib.promptDialogScript({ host: "devbox" });
+  const retry = lib.promptDialogScript({ host: "devbox", retry: true });
+  // 默认态：与历史弹窗文案一致（首行提权说明），不含重试提示——非验证路径行为面逐字保持
+  assert.ok(def.includes("需要 sudo 提权"));
+  assert.ok(def.includes("不写入对话或磁盘"));
+  assert.ok(!def.includes("密码错误"));
+  // 重试态：注明"密码错误，请重新输入"（规格要求），主机名仍在场
+  assert.ok(retry.includes("密码错误，请重新输入"));
+  assert.ok(retry.includes("devbox"));
+  assert.ok(!retry.includes("需要 sudo 提权"));
+  // 占位符全部替换：不残留任何 __XXX__ 标记（残留会原样显示给用户）
+  for (const s of [def, retry]) {
+    assert.ok(!s.includes("__LABEL__") && !s.includes("__CREDMSG__") && !s.includes("__HOST__"));
+  }
+  // 主机消毒：引号/空白剔除（与 sanitizeHostName 同源），不破坏 PowerShell 字符串
+  const dirty = lib.promptDialogScript({ host: 'my "host" x' });
+  assert.ok(!dirty.includes('"host"'));
+  assert.ok(dirty.includes("myhostx"));
+});

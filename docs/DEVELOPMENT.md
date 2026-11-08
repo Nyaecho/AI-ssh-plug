@@ -131,6 +131,10 @@ docs/       架构与规范（本目录）
 - Windows 注意：子进程句柄释放有竞态，清理临时目录用延迟 + try/catch 兜底，失败不判测试失败。
 - 真实 SSH 链路（sudo 注入/互传/Stop 唤醒/并发冲突）无法在本套件覆盖，属于**用户实测项**，
   发布说明中要保持"待实测"标注直到用户回报结果。
+- sudo 弹窗密码验证循环（0.13.0）同理：输错密码重弹、取消即败、NOPASSWD 主机不弹窗不探针、
+  探针超时预算——单测只钉住探针命令构建/认证失败分类/三态判定（`classifySudoVerifyResult`）与
+  弹窗两态文案，弹窗→探针→缓存的端到端时序需真实主机实测。测试套件绝不允许真弹 PowerShell 窗
+  （集成测试统一 `ZCODE_REMOTE_PROMPT_DISABLED=1`）。
 
 ## 9. 已知边界（改动前先读）
 
@@ -221,3 +225,13 @@ docs/       架构与规范（本目录）
   **已解决（0.12.3，纯注释勘误）**。实际判定为 `resolveMode(config) === "remote"`（pre-tool-use.mjs:49），
   enforce 已是废弃兼容别名——属状态描述过时、非行为缺陷；两处措辞已改为与判定一致
   （"resolveMode 为 remote"），代码零变化（git diff 仅注释行）。
+- **sudo 密码验证只覆盖弹窗路径，配置路径（sudoPass/环境变量）不验证**——0.13.0 起的事实记录：
+  弹窗路径有交互点可承载"输错重弹"反馈，故新增 whoami 探针验证（`sudoVerifyCommand` +
+  `classifySudoVerifyResult`，正确才缓存放行，上限 3 次）；配置路径无交互点，验证失败无处反馈，
+  维持原行为（密码错时命令暗晦失败 → fail() 带 sshErrorHint 提示），属有意不扩权而非遗漏。
+  是否给配置路径补验证（如每次会话首次使用前静默探针）属待用户决策项。
+  同批修复相邻缺陷：认证失败正则族抽单源 `isSudoAuthFailure`（lib/ssh.mjs）并补单数 attempt
+  形态——此前缓存密码错误时真实输出 "sudo: 1 incorrect password attempt" 不命中旧判定，
+  缓存不作废、下次不重弹。
+  遗留：弹窗→探针→缓存的端到端时序（输错重弹/取消即败/NOPASSWD 不弹窗）需真实主机实测，
+  见 §8。

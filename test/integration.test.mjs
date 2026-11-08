@@ -285,3 +285,24 @@ test("workspace-context：注入远程工作区指引（会话隔离的兜底扫
   assert.match(ctx, /run_in_background/);
   assert.ok(!ctx.includes("sec"));
 });
+
+// 0.13.0 弹窗密码验证（whoami 探针）的可达路径守卫：测试套件绝不允许真弹 PowerShell 窗
+// （startServer 统一置 ZCODE_REMOTE_PROMPT_DISABLED=1），弹窗路径本身由 lib 纯函数单测覆盖；
+// 此处钉住禁用弹窗时的既有行为面不变——sudo 命令在不可达主机上不触发任何弹窗/验证逻辑，
+// DNS 失败（ssh exit 255）按既有 exec 语义返回观测型负结果，文案不误报"密码错误"类验证提示。
+test("sudo 命令：弹窗禁用时主机不可达走既有通道，错误文案不含密码/验证提示", async () => {
+  const ws = freshWs("t-sudo-verify");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-sudo-verify.json") });
+  try {
+    await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/tmp/p" } });
+    const r = await s.call("tools/call", { name: "exec", arguments: { command: "sudo whoami" } });
+    assert.ok(r.msg.result?.isError === true);
+    const text = r.msg.result?.content?.[0]?.text ?? "";
+    assert.match(text, /exit 255|Could not resolve hostname/);
+    // 非认证分支：连接失败不得被误报为密码错误（重试提示只属于弹窗验证循环）
+    assert.ok(!text.includes("密码错误"));
+    assert.ok(!text.includes("验证未通过"));
+  } finally {
+    stop(s);
+  }
+});
