@@ -598,11 +598,53 @@ test("promptDialogScript：默认/note 两态文案（note 注明上次密码错
   const dirty = lib.promptDialogScript({ host: 'my "host" x' });
   assert.ok(!dirty.includes('"host"'));
   assert.ok(dirty.includes("myhostx"));
-  // note 防御性 scrub：note 只应来自 sudoRetryNote 产物（常量模板+计数），仍剔除会破坏
-  // PowerShell 单引号字符串/占位符单行结构的字符（单引号、反引号、换行）——防误用
+  // note 防御性 scrub：note 只应来自 sudoRetryNote 产物（常量模板+计数），仍剔除对 PowerShell
+  // 有义的字符——__LABEL__ 位于双引号串（" 与 $ 有义）、__CREDMSG__ 位于单引号串（' 有义），
+  // 反引号/换行破坏占位符单行结构（E4 防御纵深：当前无注入路径，剔除防误用）
   const evil = lib.promptDialogScript({ host: "h", note: "bad'note\ntext" });
   assert.ok(!evil.includes("bad'note"));
   assert.ok(evil.includes("badnotetext"));
+  const evil2 = lib.promptDialogScript({ host: "h", note: 'q1"q2$q3' });
+  assert.ok(!evil2.includes('q1"q2') && !evil2.includes("$q3"));
+  assert.ok(evil2.includes("q1q2q3"));
+});
+
+test("promptLocalPassword 执行体触达（spawn 桩注入，零真进程零弹窗）：E1 防回归", async () => {
+  // 0.14.1 E1 漏网根因：promptLocalPassword 签名参数 retry→note 改名时漏改执行体内的
+  // promptDialogScript 调用点，执行体求值未声明变量即抛 ReferenceError，被 try/catch 吞成
+  // "spawn 异常"返回 null——真机弹窗永不出现且全套测试照绿（无测试触达执行体）。
+  // 硬指标：本测试在 E1 状态下必须变红——ReferenceError 路径下桩进程不会被创建（captured
+  // 为 null）且返回值为 null，两处断言即失败。spawnFn 桩零进程零窗口（测试纪律：绝不真弹窗）。
+  let captured = null;
+  const fakeSpawn = (cmd, args, opts) => {
+    captured = { cmd, args, opts };
+    let onData = null;
+    let onClose = null;
+    const child = {
+      stdout: { on: (ev, cb) => { if (ev === "data") onData = cb; } },
+      stdin: { write: () => {}, end: () => {} },
+      kill: () => {},
+      on: (ev, cb) => { if (ev === "close") onClose = cb; },
+    };
+    // 执行体同步注册完 data/close 处理器后再放行，模拟"用户输入密码并点确定后进程退出"
+    setImmediate(() => {
+      if (onData) onData(Buffer.from("typed-password\n"));
+      if (onClose) onClose(0);
+    });
+    return child;
+  };
+  const v = await lib.promptLocalPassword({
+    host: "devbox", note: lib.sudoRetryNote(2), spawnFn: fakeSpawn, timeoutMs: 1000,
+  });
+  // 执行体完整可达：脚本构建行不抛错、桩进程生命周期接线正确、输出被取回
+  assert.equal(v, "typed-password");
+  assert.ok(captured, "spawn 桩必须被调用（promptDialogScript 调用点可达）");
+  assert.equal(captured.cmd, "powershell");
+  assert.equal(captured.opts.windowsHide, false);
+  const script = captured.args[captured.args.length - 1];
+  assert.ok(script.includes("上次密码错误（第 2 次连续），请重新输入"));
+  assert.ok(script.includes("devbox"));
+  assert.ok(!script.includes("__LABEL__") && !script.includes("__NOTE__") && !script.includes("__HOST__"));
 });
 
 test("sudo 连续失败计数与 sudoRetryNote：按主机递增/成功清零/主机隔离，模板+数字防御钳制", () => {
