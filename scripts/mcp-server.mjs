@@ -134,9 +134,10 @@ async function acquireVerifiedSudoPass(config) {
       cacheSudoPass(config.host, pass);
       return pass;
     }
-    // 连接/环境类失败：不算密码错——原样走 fail() 通道（stderr + 既有 sshErrorHint），不重弹、不缓存
+    // 连接/环境类失败：不算密码错——原样走 fail() 通道（stderr + 既有 sshErrorHint），不重弹、不缓存。
+    // 注意 fail() 形态 2 模板自插全角冒号（`${prefix}：${detail}`），prefix 不自带冒号（与其他形态 2 调用点一致）
     if (verdict === "unavailable") {
-      fail("sudo 密码验证未完成（连接或环境问题，非密码错误）：", probe, config);
+      fail("sudo 密码验证未完成（连接或环境问题，非密码错误）", probe, config);
     }
     // auth-failed：不缓存，重弹（lib 弹窗文案注明"密码错误，请重新输入"，不含密码本身）
   }
