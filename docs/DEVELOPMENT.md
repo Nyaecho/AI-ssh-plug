@@ -79,13 +79,18 @@ docs/       架构与规范（本目录）
 3. `scripts/mcp-server.mjs`：`toolXxx()` 处理器（`requireActiveConfig` → 构建 → `sshRun` → `fail`/成功文案），
    注册进 `handlers`。
 4. 集成测试：未配置、参数校验失败、主机不可达三条路径 + 成功路径（可 mock 则 mock）。
-5. 同步 README 工具表与（如影响行为）workspace-context 的指引文案。
+5. 同步 README 工具表（工具清单/能力描述）。
+
+完整判例：screenshot（0.16.0，第 19 个）与 annotate（0.17.0，第 20 个）均按本 checklist 走完——
+annotate 的三步法落点：lib/annotate.mjs（标记消毒/覆盖窗脚本构建/环境发现/失败分类，对抗单测）→
+toolAnnotate 处理器（预检 + setsid 启动两段 sshRun）→ 集成三路径（未配置/marks 缺失/主机不可达）。
 
 ### 5.2 新增钩子
 1. `hooks/hooks.json` 注册（事件名必须是七种之一；matcher 是区分大小写的正则；timeout 单位是秒）。
-2. `scripts/` 新钩子脚本：stdin JSON → `resolveConfig` → 判定；**异常一律 exit 0**。
-3. 需要输出的场景核对严格 schema（PreToolUse 用 `hookSpecificOutput.permissionDecision`，
-   上下文注入用 `additionalContext`，Stop 用 `decision/block`——以后两者实测为准）。
+2. `scripts/` 新钩子脚本：stdin JSON → `resolveConfig` → 判定；**异常一律 exit 0**（stdin 读取复用 lib/stdin.mjs）。
+3. 需要输出的场景核对严格 schema（上下文注入用 `hookSpecificOutput.additionalContext`；
+   0.15.0 起插件只保留 task-notify 一个通知兜底钩子——新增引导/拦截类钩子需要先推翻
+   "不强制重定向"的定位，属于定位级变更）。
 4. 测试：无配置静默、不可达 fail-open、正常判定三态。
 
 ### 5.3 新增配置字段
@@ -99,9 +104,8 @@ docs/       架构与规范（本目录）
 | --- | --- |
 | `ZCODE_REMOTE_CONFIG` | 配置文件绝对路径（覆盖目录查找链） |
 | `ZCODE_REMOTE_SUDO_PASS` | sudo 密码（不落盘，优先于配置文件） |
-| `ZCODE_REMOTE_LOCAL_ALLOW` | 本地放行目录（`;` 分隔） |
 | `ZCODE_REMOTE_DEFAULT_PROFILE` | 把配置文件中的命名档案提升为默认主机 |
-| `ZCODE_REMOTE_PROMPT_DISABLED` | 禁用 sudo 密码弹窗 |
+| `ZCODE_REMOTE_PROMPT_DISABLED` | 禁用所有 GUI 弹窗（sudo 密码窗 + 连接配置窗） |
 | `ZCODE_REMOTE_PROMPT_DEBUG` | 弹窗进程诊断信息打到 stderr（不含密码） |
 
 **GUI 经验教训（弹窗排查实录）**：`windowsHide: true`（CREATE_NO_WINDOW）不挡系统消息框，
@@ -139,6 +143,30 @@ docs/       架构与规范（本目录）
   三态判定（`classifySudoVerifyResult`）/失败计数与 sudoRetryNote/弹窗默认与 note 两态文案，
   弹窗→探针→缓存的端到端时序需真实主机实测。测试套件绝不允许真弹 PowerShell 窗
   （集成测试统一 `ZCODE_REMOTE_PROMPT_DISABLED=1`）。
+- screenshot 的 GNOME portal 分支（0.17.0 备胎棒）同理分层：
+  **真机已实证**（直接采信的事实）：GNOME 47+/50 封杀 `org.gnome.Shell.Screenshot` dbus 直连
+  （Ubuntu 26.04 / GNOME 50.1 返回 `GDBus.Error:AccessDenied: Screenshot is not allowed`——旧第 4
+  分支在新系统必失败）；portal 备胎的最小 python/Gio 脚本形态真机验证可用（非沙盒进程
+  interactive:false 无弹窗，Response=0 拿 file:// URI）。**单测钉住的**：portal 脚本构建断言
+  （stdout 纯净——全脚本 sys.stdout 仅 buffer.write/flush 一对、无 print；handle_token/unquote/
+  读回即删在脚本中；哨兵标记与退出码经 lib 常量与 parseScreenshotFailure 两端同源）、失败形态
+  矩阵、级联全脚本 `sh -n` 语法与 portal 脚本 `py_compile` 自检、分支4 骨架运行时冒烟
+  （成功透传/失败退出码 `exit "$PC"` 传播/临时文件清理——真 sh + PATH 桩 python3 + perl 造的
+  AF_UNIX socket 过入场守卫，无 socket 能力的环境跳过）、会话探测顺序与无会话场景运行时形态
+  （OD/OW 采集先于 DISPLAY 兜底导出——顺序即语义；真 sh + PATH 桩环境断言 exit 61 + no-session
+  标记，修复前实证恒 60 误报缺工具）。**E3 修复棒单测钉住的**（0.17.x，管道堵口+会话类型守卫）：
+  级联静态断言（`采集器 | finish` 管道形态绝迹、五采集分支统一 `$T` 中转、WL 判据单源且先于
+  分支 2/3、CAPFAIL 登记链与终判序 no-session→capture-failed→no-tool）、采集器真实失败运行时形态
+  （真 sh + 桩 import exit 1 → capture-failed 67 + stdout 空——修复前实证被管道吞成 exit 0 空
+  stdout 假成功）、纯 X11 守卫不误伤（真 sh + 桩 import 成功 → 分支3 可达 exit 0 PNG 透传）、
+  Wayland 会话跳过分支3（真 sh + 哨兵桩 import → OW 在场时绝不被调用，落 no-tool 60）、grim 失败
+  路径衔接三分支（portal 兜底成功 / portal 入场但 python 失败 → EXIT_PORTAL_DEPS 原样传播 /
+  portal 不可入场 → capture-failed 67）、capture-failed 形态解析矩阵（标记/退出码双判据、换装+
+  portal 指引、xauth 精准形态优先）。**真机待实测项**
+  （E2E 归评估员/用户）：portal 在真机的插件级端到端（回执出图）、~/图片 源文件清理实测、
+  失败形态（被拒/取消/超时/无文件/缺 gi）的真实触发与文案核对、GNOME 50.1 上旧直连确删后
+  级联仍出图；E3 增补真机项：Wayland 真机会话（GNOME/KDE）screenshot 不再走 import/maim/scrot
+  且 portal 备胎正常出图、纯 X11 真机采集器真实失败时 capture-failed 文案核对。
 
 ## 9. 已知边界（改动前先读）
 
@@ -172,7 +200,8 @@ docs/       架构与规范（本目录）
       （新增模块写明依赖边，以各文件顶部 import 语句实证）。
 - [ ] 增删/改名 MCP 工具（`scripts/tool-defs.mjs`）→ 同步 commands/help.md 工具清单与 README 工具表述；
       `npm run check` 的"工具定义/处理器对应"项必须过。
-- [ ] 改 `hooks/hooks.json` 的 matcher → 同步 README 拦截范围枚举（工作原理图、工作模式节）。
+- [ ] 增删/改名钩子或改其行为 → 同步 README「工作原理」钩子段与 ARCHITECTURE §2 进程模型
+      （0.15.0 起仅剩 task-notify 通知兜底钩子；新增引导/拦截类钩子属定位级变更，先对齐定位再动手）。
 - [ ] 改配置字段语义或废弃字段 → 同步 README 配置表与 commands/*.md 指导文案；指导性文字不得再以
       废弃字段为现用口径（兼容别名说明除外）。
 - [ ] 改数值参数的钳制区间/默认值 → 同步 tool-defs.mjs 描述文本（登记见 §11）。
@@ -244,3 +273,56 @@ docs/       架构与规范（本目录）
   本条的"配置路径不验证、是否补静默探针属待用户决策项"维持不变。
   遗留：弹窗→探针→缓存的端到端时序（输错报错/跨调用重试/取消即败/NOPASSWD 不弹窗）需真实主机
   实测，见 §8。
+- **连接配置弹窗的输入框预填值未注入（占位符字面显示）**——**已解决（0.16.1，纯构建器勘误 + 单测补齐）**。
+  0.15.0 交付的 promptConfigDialogScript 计算了消毒后的 safeHost/safeRoot 却从未替换 __HOST__/__ROOT__
+  占位符——用户看到的配置窗口输入框里是字面占位文本。根因与 0.14.1 E1 同类（构建器改签名/占位符时
+  缺端到端断言），但 E1 的教训是靠 promptLocalPassword 的 spawn 桩触达；本条清偿走纯函数单测
+  （promptConfigDialogScript 预填/占位符全替换/消毒矩阵，与 promptDialogScript 同规格）——纯构建器
+  不需要进程桩，直接断言产物字符串即可，0.15.0 漏补属测试纪律缺口。
+  附带勘误：README 配置示例残留废弃字段 mode（0.15.0 移除 mode 时漏改示例）。
+- **annotate 数值常量单源登记（0.17.0，现状记录，无漂移）**：第 20 个工具 annotate 的描述文本含
+  四处数值，全部经 lib/annotate.mjs 导出常量插值：durationMs 默认/区间
+  （ANNOTATE_DEFAULT_DURATION_MS=10000、ANNOTATE_MIN/MAX_DURATION_MS=1000/60000）、marks 上限
+  （ANNOTATE_MAX_MARKS=8）、label 长度上限（ANNOTATE_MAX_LABEL_CHARS=40）；
+  ANNOTATE_MARGIN_PX=40 只被覆盖窗脚本构建器消费、不出现在工具描述文案中（不入插值范围）。
+  延续 0.12.3 确立的"文本×常量"单源约定。
+- **screenshot portal 备胎常量单源登记（0.17.0，现状记录，无漂移）**：GNOME 分支换 xdg-desktop-portal
+  （原 gdbus 直连在 GNOME 47+/50 被封杀，真机 AccessDenied 实证）后新增常量全部 lib/screenshot.mjs
+  导出、python 脚本经字符串插值消费：失败退出码族 EXIT_PORTAL_DENIED/CANCELLED/TIMEOUT/NO_FILE/DEPS
+  = 62-66（与 parseScreenshotFailure 两端同源；62-66 在 annotate 域另有含义，同号不同义为先例）、
+  失败标记 PORTAL_MARK_DENIED/CANCELLED/TIMEOUT/NO_FILE/DEPS、等待数值 PORTAL_WAIT_SECONDS=6（还进
+  parse 超时文案）、PORTAL_CALL_TIMEOUT_MS=5000、PORTAL_HANDLE_TOKEN="rs_shot"、heredoc 界定符
+  PORTAL_HEREDOC_EOF。screenshot 既有数值（15MB/1600px）原已经 SHOT_MAX_BYTES/SHOT_DEFAULT_MAX_WIDTH
+  单源；portal 新常量均不出现在 tool-defs 描述文案中（不入插值范围）。
+- **tool-defs screenshot 描述文本与 portal 实现的措辞漂移**——**已解决（0.17.x 修复棒，纯文案清偿）**。
+  0.17.0 备胎棒登记（登记史，保留）：tool-defs.mjs 的 screenshot description 曾写"两端不落盘"
+  "GNOME Wayland(dbus，远端瞬时临时文件用完即删)"，而实现已改为 portal。清偿说明：description 对齐
+  README 修正后口径（本机不落盘；GNOME/Wayland 桌面的 portal 路径在远端 ~/图片 瞬时落盘一张、读回后
+  立即删除；分支枚举改"GNOME/Wayland 桌面(xdg-desktop-portal 非交互)"）；同源漂移 parseScreenshotFailure
+  的 no-tool 文案一并清偿（"gdbus/spectacle" 字样绝迹——直连已绝迹且 spectacle 从未被级联尝试，
+  改列实际尝试的 screencapture/grim/import/maim/scrot + portal 分支说明）；no-session/xauth 形态
+  文案逐字节不变。数值型文本无漂移（15MB/1600px 仍经常量插值，插值行未触碰）。
+- **screenshot 级联管道吞码 + Wayland 会话类型错配（E3，评估员 2 登记的继承缺陷）**——
+  **已解决（0.17.x E3 修复棒，行为修复，用户已授权）**。缺陷两型（登记史）：①管道吞码——
+  `采集器 | finish && exit 0` 形态下 POSIX sh 管道退出码取最后命令（finish=cat/magick），采集器
+  （screencapture/grim/import/maim）真实失败被吞成"exit 0 + 空 stdout"假成功：mcp-server isPng
+  拦截后报"不是 PNG（可能被会话横幅污染）"掩盖真实根因，且 `&& exit 0` 提前结束级联——后续
+  分支与 portal 兜底永不尝试（macOS/Wayland(grim)/X11(import/maim) 四处同型；scrot 与 portal
+  分支因 /tmp 中转文件形态天然免疫）；②会话类型错配——X11 分支仅 `has import` 守卫无会话类型
+  守卫，Wayland 会话 + ImageMagick 在场先试 import：auth 严格时被拒（侥幸 fall-through），
+  XWayland 允许同用户免 cookie 连接的配置下抓到空图/X 窗口图的合法 PNG 假成功（isPng 拦不住）。
+  清偿说明：①全部采集分支统一 portal 分支先例形态——采集器原生写 mktemp 瞬时文件 $T +
+  `finish < "$T"`，采集退出码可判定（不引入新远程依赖；采集器写文件是其标准调用形态；成功路径
+  仍走 finish→stdout，stdout 纯净性契约不变；$T 用完即删，落盘登记口径见 README/ARCHITECTURE
+  §4.6）；②Wayland 信号判据单源 WL（WAYLAND_DISPLAY 或 wayland socket）——分支 2/3 共用，
+  Wayland 信号在场跳过分支 3 整段（全程不碰 X11 采集器），纯 X11（OW 空 + socket 缺）行为不变；
+  ③新增采集器失败分类 capture-failed（EXIT_CAPTURE_FAILED=67 + CAPTURE_MARK_FAILED=
+  "capture-failed: <采集器名>"，与 parseScreenshotFailure 两端同源，§11"文本×常量"约定；
+  67 与既有 60/61/62-66 不冲突，62-66 在 annotate 域另有含义同号不同义为先例）：采集器在场但
+  真实失败落此形态，文案指引换装其他采集器或走 portal 备胎；终判序 no-session(61) →
+  capture-failed(67) → no-tool(60)；capture-failed 判据置于 xauth 形态之后（会话权限类根因
+  优先命中更精准的 xauth 文案）；no-tool 文案改按会话类型枚举尝试集并注明 Wayland 跳过 X11
+  采集器属预期；no-session/xauth 形态逐字节不变。证据：单测先红后绿（8 例新增，修复前实证
+  桩 import/grim 失败被管道吞成 exit 0 空 stdout、portal 兜底永不尝试；修复后 capture-failed 67 /
+  portal 兜底可达；73 tests 全绿）。**遗留真机待实测项**（归评估员/用户，见 §8）：Wayland 真机
+  （GNOME/KDE）不再走 X11 采集器且 portal 备胎出图、纯 X11 真机采集器真实失败的文案核对。

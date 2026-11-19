@@ -1,6 +1,6 @@
 {
   "name": "zcode-plugin-remote-ssh",
-  "version": "0.14.0",
+  "version": "0.17.0",
   "private": true,
   "type": "module",
   "description": "ZCode 插件：通过 SSH 把命令执行与文件操作全部转发到远程主机（开发工程化配置；运行时零 npm 依赖）",

@@ -7,9 +7,10 @@
 // 数值单源：超时/等待/尾部行数/结果上限等描述字面量与 lib 实现共用同一常量
 // （经 common barrel，scripts 只 import 它）
 import {
-  DEFAULT_TIMEOUT_MS, GREP_DEFAULT_MAX_RESULTS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, PROMPT_CACHE_MS,
-  TASK_LOGS_DEFAULT_TAIL_LINES, TASK_RESULT_DEFAULT_TAIL_LINES, TASK_RESULT_DEFAULT_WAIT_MS,
-  TASK_WAIT_MAX_SECONDS,
+  ANNOTATE_DEFAULT_DURATION_MS, ANNOTATE_MAX_DURATION_MS, ANNOTATE_MAX_LABEL_CHARS, ANNOTATE_MAX_MARKS,
+  ANNOTATE_MIN_DURATION_MS, DEFAULT_TIMEOUT_MS, GREP_DEFAULT_MAX_RESULTS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+  PROMPT_CACHE_MS, SHOT_DEFAULT_MAX_WIDTH, SHOT_MAX_BYTES, TASK_LOGS_DEFAULT_TAIL_LINES,
+  TASK_RESULT_DEFAULT_TAIL_LINES, TASK_RESULT_DEFAULT_WAIT_MS, TASK_WAIT_MAX_SECONDS,
 } from "../lib/common.mjs";
 
 // 多主机：除 status/set_config 外的所有远程工具统一注入可选 profile 参数（DRY）
@@ -139,6 +140,57 @@ const RAW_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "screenshot",
+    description:
+      "截取远程主机当前图形会话屏幕，PNG 图片直接随工具结果返回（本机不落盘；远端仅瞬时落盘、用完即删——GNOME/Wayland 桌面的 portal 路径会在远端 ~/图片 瞬时落盘一张、读回后立即删除）。" +
+      "需要远程有活动桌面会话：macOS(screencapture)、Wayland(grim)、X11(ImageMagick import/maim/scrot)、GNOME/Wayland 桌面(xdg-desktop-portal 非交互)。" +
+      `原始字节超过 ${(SHOT_MAX_BYTES / 1024 / 1024).toFixed(0)}MB 报错；ImageMagick 在场时默认降采样到宽 ≤ ${SHOT_DEFAULT_MAX_WIDTH}px（maxWidth:0 关闭）。` +
+      "注意：截取的是远程登录用户当前屏幕，仅在任务需要查看远程屏幕时调用。失败时错误信息会指明缺哪个工具与安装命令。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        display: { type: "string", description: "可选：覆盖 DISPLAY（如 :0、:1）；默认用远端环境值并兜底 :0" },
+        maxWidth: { type: "number", description: `可选：降采样目标宽度 px（等比，需远程有 ImageMagick），0 = 原始尺寸；默认 ${SHOT_DEFAULT_MAX_WIDTH}` },
+      },
+    },
+  },
+  {
+    name: "annotate",
+    description:
+      "在远程主机的物理屏幕上绘制标注（红框+编号圆片），供你向正在看屏幕的用户指认界面元素（教学/指认场景）。" +
+      "典型闭环：先 screenshot 识图，再按截图坐标调用本工具，用户抬头即可看到你指的位置，消除文字描述误差。" +
+      "坐标空间：marks 的 x/y/w/h 来自你看到的截图图片，传 imgWidth/imgHeight（=screenshot 回执里的 PNG 尺寸）即自动等比换算到物理屏幕；不传则按物理像素解释。" +
+      `标记最多 ${ANNOTATE_MAX_MARKS} 个；label 可选说明文字（≤${ANNOTATE_MAX_LABEL_CHARS} 字符，显示在框上方）。` +
+      `窗口显示 ${ANNOTATE_DEFAULT_DURATION_MS}ms（${ANNOTATE_MIN_DURATION_MS}-${ANNOTATE_MAX_DURATION_MS}）后自动消退，` +
+      "覆盖窗透明、点击穿透、不抢焦点、setsid 脱离会话（ssh 断开不影响）。" +
+      "需要远程有活动图形会话与 python3-gi/python3-gi-cairo（Ubuntu 桌面默认在场，缺失时报错并给安装指引）。" +
+      "隐私语义：标注直接画在用户正在看的物理屏幕上，调用即代表需要向用户指认。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        marks: {
+          type: "array",
+          description: "标记数组，每项 {x, y, w, h, label?}：x/y 为红框左上角坐标，w/h 为宽高（>0），编号圆片画在左上角（1-based）",
+          items: {
+            type: "object",
+            properties: {
+              x: { type: "number", description: "红框左上角 X（截图图片像素坐标）" },
+              y: { type: "number", description: "红框左上角 Y" },
+              w: { type: "number", description: "红框宽度 px（>0）" },
+              h: { type: "number", description: "红框高度 px（>0）" },
+              label: { type: "string", description: `可选：标注文字（≤${ANNOTATE_MAX_LABEL_CHARS} 字符，显示在框上方居左）` },
+            },
+            required: ["x", "y", "w", "h"],
+          },
+        },
+        imgWidth: { type: "number", description: "可选：坐标来源截图的宽度（screenshot 回执的 PNG 宽），传入后自动等比换算到物理屏幕" },
+        imgHeight: { type: "number", description: "可选：坐标来源截图的高度（screenshot 回执的 PNG 高），传入后自动等比换算到物理屏幕" },
+        durationMs: { type: "number", description: `可选：标注显示时长毫秒，${ANNOTATE_MIN_DURATION_MS}-${ANNOTATE_MAX_DURATION_MS}，默认 ${ANNOTATE_DEFAULT_DURATION_MS}，到时自动消退；越界（含 0/负值）或非有效值统一钳制/回默认并在回执注明` },
+      },
+      required: ["marks"],
+    },
+  },
+  {
     name: "task_start",
     description: "后台运行长任务（构建/测试/安装等），立即返回 id；任务脱离会话运行，超时/断连不影响。回执附看门狗命令：用 Bash 后台方式（run_in_background）执行，任务完成时宿主会主动唤醒你；未启动看门狗时下次对话兜底提醒。后台 sudo 不走自动注入——需 NOPASSWD 或 {{SUDO_PASS}}。",
     inputSchema: {
@@ -203,20 +255,28 @@ const RAW_TOOL_DEFINITIONS = [
   },
   {
     name: "set_config",
-    description: "写入/更新远程工作区配置；未提供的字段沿用已保存值。mode 切换工作模式（remote=拦截本地工具纯远程，collab=本机+远程协作放行本地工具）。传 profile 增改命名主机档案，removeProfile 删除档案。",
+    description: "写入/更新远程工作区配置；未提供的字段沿用已保存值。传 profile 增改命名主机档案，removeProfile 删除档案。可视化配置请用 configure 工具。",
     inputSchema: {
       type: "object",
       properties: {
         host: { type: "string", description: "SSH 主机（~/.ssh/config 中的别名，或 user@host）；未提供时沿用已保存值" },
         root: { type: "string", description: "可选：远程项目根目录，POSIX 绝对路径；空字符串表示清除" },
-        mode: { type: "string", description: "可选：工作模式——\"remote\"（默认，本地工具拦截，纯远程）或 \"collab\"（本机+远程协作，本地工具放行并给分工指引）" },
-        enforce: { type: "boolean", description: "已废弃的兼容别名：false 等价 mode=collab，true 等价 mode=remote；优先用 mode" },
         sudoPass: { type: "string", description: "可选：远程 sudo 密码；保存后工具回执与 status 只显示\"已配置\"，绝不会回显；空字符串表示清除；也可用环境变量 ZCODE_REMOTE_SUDO_PASS 代替落盘" },
         sudoPrompt: { type: "boolean", description: `可选：未配置 sudoPass 时，exec 遇到 sudo 命令是否弹本机输入框要密码（仅 Windows，密码只存内存 ${PROMPT_CACHE_MS / 60000} 分钟），默认 true` },
-        localAllow: { type: "array", items: { type: "string" }, description: "可选：本地放行目录列表（绝对路径或相对工作区），其中的本地文件操作/shell 命令不拦截；空数组表示清除" },
         profile: { type: "string", description: "可选：命名主机档案名（字母/数字/_/-）——本次更新写入 hosts[profile]，供其他工具用 profile 参数切换；档案字段未设置的沿用顶层默认" },
         removeProfile: { type: "string", description: "可选：删除指定名称的主机档案" },
         configPath: { type: "string", description: "可选：配置文件写入路径，默认 <workspace>/.zcode/remote-workspace.json" },
+      },
+    },
+  },
+  {
+    name: "configure",
+    description:
+      "远程连接的可视化配置入口（弹窗出现在用户屏幕上）。action=\"setup\"：弹出配置窗口（预填现有值）让用户填写 SSH 主机与根目录并保存；action=\"clear\"：删除配置文件，插件回到未配置状态（下次调用远程工具会再次弹配置窗）。当用户要求「配置/修改/清除远程连接」或任何工具报「尚未配置」时调用本工具。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", description: "可选：\"setup\"（默认，弹配置窗口由用户填写并保存）或 \"clear\"（删除配置文件）" },
       },
     },
   },
@@ -230,9 +290,10 @@ const RAW_TOOL_DEFINITIONS = [
   },
 ];
 
-// 导出前给全部远程工具注入 profile 参数（status 展示全部档案、set_config 自带 profile 语义，均排除）
+// 导出前给全部远程工具注入 profile 参数（status 展示全部档案、set_config/configure 自带配置
+// 语义，均排除）
 export const TOOL_DEFINITIONS = RAW_TOOL_DEFINITIONS.map((t) =>
-  t.name === "status" || t.name === "set_config"
+  t.name === "status" || t.name === "set_config" || t.name === "configure"
     ? t
     : { ...t, inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties, ...PROFILE_ARG } } },
 );

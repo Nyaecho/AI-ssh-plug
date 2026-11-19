@@ -1,8 +1,9 @@
-# remote-ssh — 远程 SSH 工作区插件
+# remote-ssh — agent 的 SSH 通道工具
 
-把 ZCode 的**所有**文件操作与 shell 命令通过 SSH 转发到远程主机执行：
+一条替 agent 维护好的 SSH 通道：**agent 直接传入 bash 命令即可在远程执行**。
 
-- **本地机器**只运行 ZCode 与 agent 逻辑，不需要安装任何开发环境（编译器、运行时、依赖库全在远程）；
+- **不强制、不接管**：插件不拦截、不引导 agent 的任何本地操作——会话按用户意图自由调用插件能力；
+  本地因此可以零开发环境（编译器、运行时、依赖库全在远程），也可以本机/远程混合协作，由 agent 按任务选边；
 - **远程机器**只需要一个 sshd，只承担命令本身的算力，不跑 ZCode/agent。
 
 ## 工作原理
@@ -10,19 +11,21 @@
 ```
 ZCode（本地）
  ├── remote-ssh MCP 服务器 ──系统 ssh 客户端──► 远程主机 sshd ──► 项目文件 / 命令
- └── PreToolUse 钩子：拦截本地 Bash/Read/Write/Edit/ApplyPatch/Glob/Grep，deny 并提示改用远程工具
+ └── UserPromptSubmit/SessionStart 钩子：仅在本工作区有未读的后台任务完成通知时注入，其余静默
 ```
 
 - **MCP 服务器**（零 npm 依赖，Node 编写，包装系统 `ssh`）提供远程工具：
   `exec`（=Bash）、`read`（=Read）、`write`（=Write）、`edit`（=Edit，精确字符串替换）、
   `glob`（=Glob）、`grep`（=Grep，优先 rg、回退 grep -rnE）、`list`（ls -la）、
-  `upload`/`download`（本机⇄远程互传）、
-  `status`（配置 + 连接测试）、`set_config`（写配置）、`clear_sudo_cache`（主动清除 sudo 密码缓存，见「sudo 提权」一节）；
+  `upload`/`download`（本机⇄远程互传）、`screenshot`（远程屏幕截图直传，见「屏幕截图」一节）、
+  `annotate`（远程屏幕标注，见「屏幕标注」一节）、
+  `status`（配置 + 连接测试）、`set_config`（写配置）、`configure`（可视化配置入口）、`clear_sudo_cache`（主动清除 sudo 密码缓存）；
   另有 5 个后台任务工具
   `task_start`/`task_result`/`task_logs`/`task_list`/`task_stop`（见「后台任务」一节）。
-- **钩子**：`PreToolUse` 在远程专用模式（`mode: "remote"`）时 deny 本地文件/命令工具（deny 理由里给出对应远程工具名）；
-  `SessionStart` / `UserPromptSubmit` 注入远程工作区上下文，让模型从一开始就走远程工具。
-- 未配置 host 时插件完全静默（钩子直接放行，MCP 工具报"未配置"），不影响本地工作区。
+- **钩子**：仅保留任务完成通知兜底——本工作区有"已完成未读"的后台任务时注入通知，其余一律静默；
+  没有任何拦截/引导钩子，agent 的本地操作永不被插件触碰。
+- **未配置时**：调用远程工具会弹出**可视化配置窗口**（host/root 两个输入框）由用户填写并保存，之后原调用继续执行。
+  配置只存本工作区 `.zcode/remote-workspace.json`，不影响其他会话/项目；也可用 `configure` 工具主动发起配置或清空配置。
 
 ## 要求
 
@@ -53,8 +56,7 @@ ZCode（本地）
 ```json
 {
   "host": "devbox",
-  "root": "/home/ubuntu/myproject",
-  "mode": "remote"
+  "root": "/home/ubuntu/myproject"
 }
 ```
 
@@ -62,11 +64,8 @@ ZCode（本地）
 | --- | --- |
 | `host` | SSH 主机：`~/.ssh/config` 别名，或 `user@host` |
 | `root` | 远程项目根目录；exec 的工作目录、相对路径的基准（status 会校验其存在性） |
-| `mode` | 工作模式：`remote`（默认）拦截本地工具、纯远程专用；`collab` 本机+远程协作，本地工具放行并注入分工指引（见下节） |
-| `enforce` | 已废弃的兼容别名：`false` 等价 `mode: "collab"`，`true` 等价 `remote`；新配置请用 `mode` |
 | `sudoPass` | 可选：远程 sudo 密码（见下节）；保存时文件自动 chmod 600（POSIX 上生效），工具回执与 status 永不回显 |
 | `sudoPrompt` | 可选：未配置 sudoPass 时，exec 遇到 sudo 命令弹**本机掩码输入框**要密码（仅 Windows；输入先经 whoami 探针验证、正确才放行并缓存 15 分钟），默认 `true`；环境变量 `ZCODE_REMOTE_PROMPT_DISABLED` 可整体禁用 |
-| `localAllow` | 可选：本地放行目录数组（见「本地放行」一节）；也可用环境变量 `ZCODE_REMOTE_LOCAL_ALLOW`（`;` 分隔） |
 | `hosts` | 可选：命名主机档案表（见「多主机」一节），档案字段未设置的沿用顶层默认 |
 
 ## 多主机（同一会话连多台服务器）
@@ -86,7 +85,7 @@ ZCode（本地）
 
 - 所有远程工具都有可选 `profile` 参数：`exec {command:"uptime", profile:"prod"}`、
   `upload {..., profile:"db"}` 等；不传 = 默认主机；
-- 档案只写差异字段即可（host 必填），其余（enforce、sudoPrompt 等）沿用顶层默认；
+- 档案只写差异字段即可（host 必填），其余（sudoPrompt 等）沿用顶层默认；
 - 对模型直接说"连 prod 那台看看负载"即可，它会自动带 profile 参数；
 - 管理档案：对话中说"添加主机档案 prod，地址 ..."（走 `set_config` 的 `profile` 参数），
   或"删除 prod 档案"（`removeProfile`）；`status` 会列出全部档案。
@@ -95,28 +94,23 @@ ZCode（本地）
 `ZCODE_REMOTE_DEFAULT_PROFILE=prod` 把某个档案提升为默认主机——同一份配置、不同环境/
 CI 任务选不同默认；档案名不存在时忽略该变量。sudo 弹窗缓存按主机各自独立（15 分钟）。
 
-注意：钩子（本地拦截、上下文注入、任务兜底通知）只作用于**默认主机**；
+注意：任务兜底通知钩子只作用于**默认主机**；
 其他主机的后台任务请用带 profile 的 `task_result` 主动查询（看门狗命令同样可带 profile 的主机）。不同项目连不同机器则更简单——
 每个项目各自 `.zcode/remote-workspace.json`，天然隔离。
 
-## 本地放行（白名单）
+## 配置（可视化弹窗）
 
-有些产出**必须**落在本地：ZCode 会话内嵌可视化（内置放行，无需配置）、拖拽进对话的附件、
-本地生成的报告/文档。把这些目录配进 `localAllow`（绝对路径，或相对工作区）后，
-其中的本地文件操作不再被拦截：
+- **自动弹出**：调用任意远程工具时若本工作区还没有配置，弹出配置窗口（host 必填、root 选填），
+  用户填写保存后原调用继续执行——不需要提前跑任何 setup 命令；
+- **主动发起**：对 agent 说"配置远程连接/修改连接"，它调用 `configure` 工具（action:"setup"，
+  预填现有值）；"清空远程配置"则 `configure`（action:"clear"，删除配置文件）；
+- 用户取消弹窗后，本进程内不再自动弹出（防反复打扰），`configure` 可随时再次发起；
+- 配置也可编程式写入：`set_config`（支持多主机档案 `hosts`，见「多主机」一节）。
 
-```json
-{ "host": "devbox", "root": "/srv/app", "localAllow": ["E:\\Reports", "downloads"] }
-```
+## 工作模式（已移除）
 
-- Read/Write/Edit/Glob/Grep：目标路径落在白名单目录内即放行；
-- Bash：命令文本**提及**任一白名单目录即放行（无法静态解析 shell，这是文档化的近似判断，正反斜杠都识别）；
-- 内置放行 ZCode 会话可视化目录（`*/.zcode/v2/visualizations/*`）。
-
-## 会话启动注入远程项目说明
-
-`SessionStart` 钩子会尝试抓取远程 root 下的 `AGENTS.md` / `CLAUDE.md` / `README*`（取第一个存在的，
-前 80 行）注入上下文——远程项目的约定从会话一开始就对模型可见。抓取失败（未联网等）不影响主上下文。
+0.15.0 起插件不再拦截/引导 agent 的任何操作，此前 `mode`/`enforce`/`localAllow` 字段已废弃
+（老配置中的残留字段会被静默忽略）。会话按用户意图自由选择本地工具或 remote-ssh 远程工具。
 
 ## sudo 提权
 
@@ -224,6 +218,54 @@ CI 任务选不同默认；档案名不存在时忽略该变量。sudo 弹窗缓
 - 对模型直接说"把远程的 dist 目录拉到本地 D:\build"或"把本地 E:\assets\a.png 传到项目根"即可，
   它会调用对应工具并自动处理方向。
 
+## 屏幕截图（远程桌面直传，本机不落盘）
+
+`screenshot` 截取远程主机当前图形会话屏幕，PNG 以 MCP 图片内容**直接随工具结果返回**给模型——
+不下载文件、不写本地磁盘。远端仅瞬时落盘、同命令内用完即删：**各采集分支统一走 /tmp 瞬时中转
+文件**（采集器真实退出码可判定，杜绝 `采集器 | 管道` 退出码被末端命令吞没的假成功）；**GNOME/Wayland
+桌面的 portal 路径会在远端 ~/图片 瞬时落盘一张，读回后立即删除**（portal 只认文件 URI、无法流式，
+属平台限制而非实现偷懒；0.17.0 事实性修正，原"两端不落盘"表述随 portal 平台限制显式放宽）：
+
+| 环境 | 实现 |
+| --- | --- |
+| macOS | screencapture（瞬时临时文件） |
+| Wayland（Sway/Hyprland/Kali-Wayland 等） | grim（瞬时临时文件，自动推导 WAYLAND_DISPLAY/DBUS 环境变量） |
+| X11 | ImageMagick import → maim → scrot（瞬时临时文件；**仅纯 X11 会话尝试**——Wayland 会话跳过 X11 采集器：XWayland 根窗口非真实桌面，防止抓到空图/X 窗口图的假成功） |
+| GNOME/Wayland 桌面 | xdg-desktop-portal（非交互；GNOME 47+ 已封杀 dbus 直连，portal 为标准备胎） |
+
+> GNOME 直连封杀背景：GNOME Shell 47+ 对 `org.gnome.Shell.Screenshot` 的 dbus 直连返回
+> `AccessDenied`（Ubuntu 26.04 / GNOME 50.1 真机实证），插件因此改走 `org.freedesktop.portal.Screenshot`
+> 非交互调用（对非沙盒进程不应弹确认框，直接成功）。
+
+- 参数：`display`（覆盖 DISPLAY，默认远端环境值并兜底 :0）、`maxWidth`（降采样目标宽，默认 1600px，
+  需远程有 ImageMagick；0 = 原始尺寸）。原始字节超 15MB 报错；
+- 无图形会话/缺截图工具时，错误信息会指明缺哪个工具与安装命令（如 `sudo apt install imagemagick`）；
+  截图工具已安装但执行失败时，错误信息会点名该工具，并给换装其他采集器或走 portal 备胎路径的指引；
+- 隐私语义：截取的是远程登录用户当前屏幕，仅在任务需要查看远程屏幕时调用。
+
+## 屏幕标注（在用户正看的物理屏幕上指认）
+
+`annotate` 在远程主机的**物理屏幕**上绘制标注（红框 + 编号圆片），用于 agent 教学/指认：
+先 `screenshot` 识图，再按你看到的截图坐标画出标记——用户抬头就能看到 agent 指的是哪个按钮/区域，
+消除文字描述误差。
+
+- 参数：`marks`（必填数组，每项 `{x, y, w, h, label?}`，最多 8 个；x/y 是红框左上角坐标，编号圆片
+  画在左上角，label 可选说明文字 ≤40 字符显示在框上方居左）、`imgWidth`/`imgHeight`（可选，
+  =screenshot 回执里的 PNG 尺寸；传入后坐标自动等比换算到物理屏幕，不传按物理像素解释）、
+  `durationMs`（显示时长，默认 10000ms，区间 1000-60000，到时自动消退）、`profile`；
+- 坐标空间：marks 的坐标来自你看到的截图图片；截图通常被降采样过，传 imgWidth/imgHeight 即按
+  「物理屏幕尺寸/图片尺寸」等比换算（回执会给出换算系数与换算后的物理坐标）；
+- 实现：GTK3 经 XWayland 的定位小窗（非全屏）——真透明、点击穿透、不抢焦点、置顶显示；
+  `setsid` 脱离会话后台启动，ssh 断开不影响，到时自灭；回执前经 1.5 秒短窗存活确认（要求覆盖窗
+  日志出现 SHOWN 事件且无 Python traceback，否则定形失败并附日志摘录——启动即崩溃不会被误报成功）；
+  窗口几何自钳制屏内（mutter 会把负坐标
+  X11 窗口钳回屏内导致标记位移，脚本先自钳再平移画布，标记绝对坐标不变）；纯 X11 会话同样可用；
+- 依赖：`python3-gi`（Ubuntu 桌面版默认在场）+ `python3-gi-cairo`（可能缺失；缺失时报错并给出
+  `sudo apt install python3-gi-cairo` 指引，插件绝不静默安装）；无图形会话时报错并给兜底建议
+  （与 screenshot 的 no-session 语义一致）；
+- 闭环用法示例：`screenshot {}` 识图定位按钮 → `annotate {marks:[{x:120,y:80,w:200,h:60,label:"是这个按钮吗？"}], imgWidth:1600, imgHeight:900}` → 10 秒后标记自动消失；如需复核可再 `screenshot`；
+- 隐私语义：标注直接画在用户正在看的屏幕上——agent 调用即代表需要向用户指认，无人查看时不要滥用。
+
 ## 并发与子代理
 
 多个子代理（或主代理 + 子代理）并行工作时插件是安全的：
@@ -240,26 +282,15 @@ CI 任务选不同默认；档案名不存在时忽略该变量。sudo 弹窗缓
 仍属预期行为（非竞态）：两个代理同时写**不同**文件、同时 exec 各自命令，完全并行互不影响；
 同时 edit 同一文件时会有一方收到冲突重做，这是保守但正确的取舍。
 
-## 工作模式（远程专用 ⇄ 本机协作）
+## 停用
 
-- **`mode: "remote"`（默认）**：本地 Bash/Read/Write/Edit/ApplyPatch/Glob/Grep 被拦截并引导到远程工具，
-  本地只跑 ZCode——适合"本地零环境"的初衷；`localAllow` 白名单仍是此模式下的定向逃生口。
-- **`mode: "collab"`**：既操控远程也操控本机。本地工具全部放行（不再拦截），
-  常驻注入改为**分工指引**：远程项目用 remote-ssh 工具（远程 POSIX 路径），
-  本机任务用本地工具（Windows 路径），按任务所在机器选边；互传/后台任务/sudo 提权等能力照常。
-- 切换：对 ZCode 说"切换到本机协作模式"/"切回远程专用模式"（走 `set_config` 的 `mode` 参数），
-  或 `/remote-setup` 时指定；`status` 会显示当前模式。
-
-## 暂停 / 恢复远程模式
-
-- 暂停：直接对 ZCode 说"暂停远程模式"，模型会调 `set_config` 把 `mode` 设为 `collab`；
-- 恢复：说"恢复远程模式"；
-- 彻底关闭：删除配置文件，或在 设置 → 插件 中禁用本插件。
+- 临时不用：不对 agent 提远程相关的需求即可——插件完全被动，不会主动干涉任何本地操作；
+- 彻底关闭：删除配置文件（或 `configure` action:"clear"），或在 设置 → 插件 中禁用本插件。
 
 ## 注意事项
 
 - **安全**：远程工具会在远程主机上执行任意 shell 命令，等同于你本机 `ssh` 的权限，请仅连接可信主机。
-- **sudo 密码**：落盘于配置文件时是明文（已尽力 chmod 600）；`enforce=false` 期间本地 Read 可以读到该文件，
+- **sudo 密码**：落盘于配置文件时是明文（已尽力 chmod 600）；本地进程/会话可以读到该文件，
   请自行权衡；最安全是 sudoers NOPASSWD 或环境变量。`pty:true` 与 sudo 密码同用时插件会延迟发送 stdin
   并在远程关闭回显，但极端时序下仍有回显风险，建议该组合改用 NOPASSWD。
   sudo 弹窗路径（Windows 未配置密码时）输错密码会被探针立即发现并明确报错（"第 N 次连续错误"
@@ -303,17 +334,17 @@ lib/ssh.mjs                 ssh 执行器（文本/raw、pty、stdin 注入、�
 lib/format.mjs              共享格式化纯函数（截断标记、数值区间钳制）
 lib/remote-fs.mjs           远程路径与文件原语（put/get/find/briefing、glob）
 lib/sudo.mjs                exec 的 sudo 前奏、{{SUDO_PASS}} 占位符与密码验证探针命令
-lib/local-allow.mjs         本地白名单（localAllow / 内置可视化目录）
 lib/transfer.mjs            本地目录递归枚举（walkLocal）
 lib/tasks.mjs               远程后台任务（task_start/list/logs/result/stop + 完成通知扫描/格式化）
-lib/prompt.mjs              sudo 密码本机弹窗（Windows 掩码输入）+ 弹窗密码缓存/连续失败计数/有效密码解析/探针三态判定
+lib/prompt.mjs              sudo 密码本机弹窗（Windows 掩码输入）+ 弹窗密码缓存/连续失败计数/有效密码解析/探针三态判定 + 连接配置弹窗
+lib/screenshot.mjs          远程屏幕截图（级联命令构建/portal 脚本构建/失败分类/PNG 元信息解析）
+lib/annotate.mjs            远程屏幕标注（GTK3 覆盖窗脚本构建/标记消毒/X 会话环境发现/SHOWN 存活确认解析/失败分类）
 lib/probe.mjs               status 主机探测（探针命令构建与输出解析）
 lib/log.mjs                 进程级诊断日志（统一 [remote-ssh] stderr 外壳）
-lib/stdin.mjs               钩子进程 stdin 读取（两钩子共用，fail-open）
+lib/stdin.mjs               钩子进程 stdin 读取（task-notify 专用，fail-open）
 scripts/mcp-server.mjs      MCP 服务器（stdio JSON-RPC，零依赖，并发分发）
 scripts/tool-defs.mjs       MCP 工具契约数据（名称/描述/Schema，纯数据无逻辑）
-scripts/pre-tool-use.mjs    PreToolUse 拦截钩子（白名单/看门狗放行，fail-open）
-scripts/workspace-context.mjs SessionStart/UserPromptSubmit 上下文注入 + 远程项目简报 + 未读通知兜底（按工作区隔离）
+scripts/task-notify.mjs     UserPromptSubmit/SessionStart 钩子：仅注入本工作区的后台任务完成通知（其余静默）
 hooks/hooks.json            钩子注册
 commands/                   /help、/remote-setup、/remote-status
 ```

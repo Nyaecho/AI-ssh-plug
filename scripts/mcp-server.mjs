@@ -2,25 +2,26 @@
 // stdio 传输（按行 JSON-RPC 2.0），零 npm 依赖；工具契约（名称/描述/Schema）在 ./tool-defs.mjs，
 // 命令组装/提权/白名单等领域逻辑在 lib/
 import { createInterface } from "node:readline";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  CONFIG_BASENAME, CONFLICT_EXIT_CODE, FAST_CONNECT_TIMEOUT, MAX_RAW_BYTES, MAX_STREAM_BYTES,
-  TASK_RESULT_DEFAULT_WAIT_MS, TASK_WAIT_MAX_SECONDS, applyEditReplacement, cacheSudoPass,
-  catWithCksumCommand, cdPrefix, chmodIfSecret, classifySudoVerifyResult, clearSudoAuthFailureCount,
-  clamp, composeExec, configCandidates,
-  dropCachedSudoPass, effectiveSudoConfig, effectiveSudoPass, findFilesCommand, getCachedSudoPass,
-  getFileCommand, GREP_DEFAULT_MAX_RESULTS, grepCommand, isActive, isPromptSupported,
-  isSudoAuthFailure, isTaskIdConflict, logDiag,
-  makeTaskId, maskedHostSummary,
-  mergeHostFields, parseGlobMatches, parseStatusWarnings, parseTaskList, promptLocalPassword,
-  putFileCommand, putFileIfUnchangedCommand, readSudoPass, readTextCommand, recordSudoAuthFailure,
-  remoteJoin, resolveConfig, resolveMode, resolveProfileConfig, resolveRemotePath, saveConfig,
-  shouldPromptForSudo, shQuote, splitCksum, sshErrorHint, sshRun, statusProbeCommand,
-  substituteSudoPass, sudoAuthFailureCount, sudoRetryNote, sudoVerifyCommand, taskListCommand,
-  taskLogsCommand, taskOwnerKey,
-  taskResultCommand,
+  CONFIG_BASENAME, CONFLICT_EXIT_CODE, DEFAULT_TIMEOUT_MS, FAST_CONNECT_TIMEOUT,
+  MAX_RAW_BYTES, MAX_STREAM_BYTES, SHOT_DEFAULT_MAX_WIDTH, SHOT_MAX_BYTES,
+  TASK_RESULT_DEFAULT_WAIT_MS, TASK_WAIT_MAX_SECONDS, annotateAliveFailureMessage, annotateDuration,
+  annotateEnvDiscoveryCommand, annotateLaunchCommand, annotateOverlayScript, applyEditReplacement, cacheSudoPass,
+  catWithCksumCommand, cdPrefix, chmodIfSecret, classifyAnnotateFailure, classifySudoVerifyResult,
+  clearSudoAuthFailureCount, clamp, composeExec, configCandidates, dropCachedSudoPass,
+  effectiveSudoConfig, effectiveSudoPass, findFilesCommand, getCachedSudoPass, getFileCommand,
+  GREP_DEFAULT_MAX_RESULTS, grepCommand, isActive, isPromptSupported, isSudoAuthFailure,
+  isTaskIdConflict, logDiag, makeTaskId, maskedHostSummary, mergeHostFields, parseAnnotateAlive, parseAnnotateEnv,
+  parseGlobMatches, parseScreenshotFailure, parseStatusWarnings, parseTaskList, promptConfigDialog,
+  promptLocalPassword, putFileCommand, putFileIfUnchangedCommand, readSudoPass, readTextCommand,
+  recordSudoAuthFailure, remoteJoin, resolveConfig, resolveProfileConfig, resolveRemotePath,
+  saveConfig, sanitizeMarks, screenshotCascadeScript, shouldPromptForSudo, shQuote, splitCksum,
+  sshErrorHint, sshRun, statusProbeCommand, substituteSudoPass, sudoAuthFailureCount, sudoRetryNote,
+  sudoVerifyCommand, taskListCommand, taskLogsCommand, taskOwnerKey, taskResultCommand,
   taskStartCommand, taskStopCommand, truncationNote, walkLocal, watchInstruction,
+  pngDimensions as pngImageDimensions, isPng as isPngImage,
 } from "../lib/common.mjs";
 import { TOOL_DEFINITIONS as tools } from "./tool-defs.mjs";
 
@@ -28,26 +29,64 @@ import { TOOL_DEFINITIONS as tools } from "./tool-defs.mjs";
 const manifest = JSON.parse(readFileSync(new URL("../.zcode-plugin/plugin.json", import.meta.url), "utf8"));
 const serverInfo = { name: manifest.name, version: manifest.version };
 
-function requireActiveConfig() {
-  const { path: configPath, config, error } = resolveConfig(process.cwd());
-  // 前置失败统一走错误通道（fail() 单一出口）：error 来自 resolveConfig 的定形文案（如"不是合法 JSON"）
-  if (error) fail(error);
-  if (!isActive(config)) {
-    fail(
-      `尚未配置远程工作区。请用 /remote-setup <host> [root] 配置` +
-      `（或手动创建 ${configPath ?? `<workspace>/.zcode/${CONFIG_BASENAME}`}，内容如 {"host":"myserver","root":"/home/me/project"}）`,
-    );
-  }
-  return { configPath, config };
+// ---------- 配置检测与可视化配置（0.15.0）：未配置时弹窗补齐，复用 sudo 弹窗同一 GUI 通道 ----------
+
+// 用户取消过配置弹窗后，本服务器进程内不再自动弹出（防 agent 重试循环骚扰用户）；
+// configure 工具显式发起不受此限，保存/清空成功后重置（用户意图明确）
+let configDialogDismissed = false;
+
+// 落盘目标：显式指定 > 已存在的配置文件 > 候选链第一位（含 ZCODE_REMOTE_CONFIG 覆盖）
+function configWriteTarget(resolved, explicit) {
+  return path.resolve(explicit || resolved.path || configCandidates(process.cwd())[0]);
 }
 
-// 工具级配置解析：默认主机 + 可选命名档案（params.profile）+ 弹窗缓存密码注入。
-// 单点包裹，所有需要 sudo 的原语（composeExec/put/get/{{SUDO_PASS}}）自动获得有效密码。
-// 前置失败同样经统一错误通道：requireActiveConfig 内 fail()；未知档案由 lib resolveProfileConfig
-// 定形抛出（与 fail() 同经 handleRequest catch 转换为 isError）。
-function requireToolConfig(params) {
-  const { configPath, config } = requireActiveConfig();
-  return { configPath, config: effectiveSudoConfig(resolveProfileConfig(config, params?.profile)) };
+// 弹窗表单是权威输入：按表单重建顶层条目（host 必填、root 选填）；sudo 凭据仅在同主机时沿用
+//（换主机不带旧凭据），hosts 档案段始终保留；任一处含密则收紧文件权限
+function saveDialogConfig(resolved, answers) {
+  const old = resolved.config ?? {};
+  const entry = { host: answers.host };
+  if (answers.root) entry.root = answers.root;
+  const sameHost = old.host === answers.host;
+  if (sameHost && old.sudoPass) entry.sudoPass = old.sudoPass;
+  if (sameHost && old.sudoPrompt !== undefined) entry.sudoPrompt = old.sudoPrompt;
+  const next = old.hosts ? { ...entry, hosts: old.hosts } : entry;
+  const target = configWriteTarget(resolved);
+  saveConfig(target, next);
+  chmodIfSecret(target, next);
+  return { target, entry, next };
+}
+
+// 无有效配置时的交互式补齐：可弹窗平台弹 host/root 配置框，用户提交即保存并继续；
+// 取消/超时置 dismissed 锁（本进程不再自动弹，configure 工具可显式再发起）。
+// 弹窗不可用（非 Windows/禁用开关）或已 dismissed → 原样返回，由调用方走定形错误。
+async function ensureInteractiveConfig() {
+  const resolved = resolveConfig(process.cwd());
+  if (isActive(resolved.config)) return resolved;
+  if (!isPromptSupported() || configDialogDismissed) return resolved;
+  const answers = await promptConfigDialog({ host: resolved.config?.host ?? "", root: resolved.config?.root ?? "" });
+  if (!answers || !answers.host) {
+    configDialogDismissed = true;
+    return resolved;
+  }
+  const { next } = saveDialogConfig(resolved, answers);
+  configDialogDismissed = false;
+  return { path: configWriteTarget(resolved), config: next };
+}
+
+// 工具级配置解析：未配置先走可视化配置补齐 → 默认主机 + 可选命名档案（params.profile）
+// → 弹窗缓存密码注入。单点包裹，所有需要 sudo 的原语（composeExec/put/get/{{SUDO_PASS}}）
+// 自动获得有效密码。
+async function requireToolConfig(params) {
+  await ensureInteractiveConfig();
+  const { config } = resolveConfig(process.cwd());
+  if (!isActive(config)) {
+    fail(
+      `尚未配置远程工作区（配置弹窗已取消或不可用，本进程内不再自动弹出）。` +
+      `可调用 configure 工具（action:"setup"）重新发起可视化配置，或用 set_config 编程式配置` +
+      `（或手动创建 <workspace>/.zcode/${CONFIG_BASENAME}，内容如 {"host":"myserver","root":"/home/me/project"}）`,
+    );
+  }
+  return { config: effectiveSudoConfig(resolveProfileConfig(config, params?.profile)) };
 }
 
 // 统一错误出口（0.12.2 错误通道统一，DEVELOPMENT §3）：mcp-server 内"工具失败"类 throw 的唯一
@@ -166,25 +205,33 @@ function invalidateSudoCacheOn(config, stderr) {
   }
 }
 
-// clear_sudo_cache（0.14.0 第 17 个工具）：主动作废该档案主机的弹窗 sudo 密码缓存——换密码后
+// clear_sudo_cache（第 17 个工具）：主动作废该档案主机的弹窗 sudo 密码缓存——换密码后
 // 不必等 15 分钟缓存过期。纯本地进程内操作，不建 ssh 连接（主机不可达同样可用）；无缓存可清
 // 也正常确认（幂等）。认证失败计数保留不清：它是诊断信息（连续错几次），成功验证才清零——
 // 与缓存是两套状态（缓存=凭据生命周期，计数=诊断），清除凭据不应抹掉诊断记录。
+// 非交互路径：未配置主机时直接友好确认（清缓存不需要为此弹配置窗）。
 function toolClearSudoCache(params) {
-  const { config } = requireToolConfig(params);
-  const had = getCachedSudoPass(config.host) !== null;
-  dropCachedSudoPass(config.host);
+  const { config } = resolveConfig(process.cwd());
+  if (!isActive(config)) {
+    return {
+      text: "当前没有已配置的远程主机，sudo 密码缓存为空，无需清除。如需配置连接，调用 configure 工具（action:\"setup\"）。",
+      isError: false,
+    };
+  }
+  const eff = effectiveSudoConfig(resolveProfileConfig(config, params?.profile));
+  const had = getCachedSudoPass(eff.host) !== null;
+  dropCachedSudoPass(eff.host);
   return {
     text: had
-      ? `已清除 ${config.host} 的 sudo 密码缓存，下次 sudo 命令将重新弹窗验证。` +
+      ? `已清除 ${eff.host} 的 sudo 密码缓存，下次 sudo 命令将重新弹窗验证。` +
         "（配置文件/环境变量中的 sudoPass 不受影响；认证失败计数保留，成功验证后清零）"
-      : `${config.host} 当前没有可清除的 sudo 密码缓存（从未缓存或已过期），下次 sudo 命令将按既有流程验证。`,
+      : `${eff.host} 当前没有可清除的 sudo 密码缓存（从未缓存或已过期），下次 sudo 命令将按既有流程验证。`,
     isError: false,
   };
 }
 
 async function toolExec(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   // 无可用密码且命令含 sudo 时弹窗补齐；弹窗成功后重新包裹（requireToolConfig 已包过一次）
   await ensureSudoPass(config, params.command);
   const composed = composeExec(effectiveSudoConfig(config), params);
@@ -211,7 +258,7 @@ async function toolExec(params) {
 }
 
 async function toolRead(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const file = resolveRemotePath(config, params.path);
   const r = await sshRun(config, readTextCommand(file, { offset: params.offset, limit: params.limit }));
   if (r.failed || r.code !== 0) fail(`读取 ${file} 失败`, r, config);
@@ -227,7 +274,7 @@ async function toolRead(params) {
 }
 
 async function toolWrite(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const file = resolveRemotePath(config, params.path);
   const put = putFileCommand(config, file, params.content);
   const r = await sshRun(config, put.command, { input: put.input });
@@ -251,7 +298,7 @@ async function readEditableFile(config, file) {
 }
 
 async function toolEdit(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const file = resolveRemotePath(config, params.path);
   if (params.old_string === params.new_string) {
     fail("old_string 与 new_string 相同，无需编辑");
@@ -276,7 +323,7 @@ function resolveBaseDir(config, p) {
 }
 
 async function toolGlob(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const base = resolveBaseDir(config, params.path);
   const r = await sshRun(config, findFilesCommand(base));
   if (r.failed || r.code !== 0) fail("find 失败", r);
@@ -291,7 +338,7 @@ async function toolGlob(params) {
 }
 
 async function toolGrep(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const base = resolveBaseDir(config, params.path);
   const max = Math.max(1, Math.floor(params.maxResults ?? GREP_DEFAULT_MAX_RESULTS));
   const r = await sshRun(config, grepCommand(params.pattern, base, params.include));
@@ -307,7 +354,7 @@ async function toolGrep(params) {
 }
 
 async function toolList(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const dir = resolveBaseDir(config, params.path);
   const r = await sshRun(config, `ls -la ${shQuote(dir)}`);
   if (r.failed || r.code !== 0) fail(`列出 ${dir} 失败`, r);
@@ -318,18 +365,18 @@ async function toolStatus() {
   const { path: configPath, config, error } = resolveConfig(process.cwd());
   const header = (configPath ? `配置文件：${configPath}` : `未找到配置文件（查找位置含 <workspace>/.zcode/${CONFIG_BASENAME} 与 ~/.zcode/${CONFIG_BASENAME}）`) + (error ? `\n${error}` : "");
   if (!isActive(config)) {
-    return { text: `${header}\n远程工作区未配置。使用 /remote-setup <host> [root] 进行配置。`, isError: false };
+    return {
+      text: `${header}\n远程工作区未配置。调用任意远程工具（exec/status 等）会弹出配置窗口由用户填写；` +
+        `也可调用 configure 工具（action:"setup"）主动发起配置。`,
+      isError: false,
+    };
   }
   const profileList = Object.entries(config.hosts ?? {})
     .map(([n, h]) => `${n}=${h?.host}${h?.root ? ":" + h.root : ""}`)
     .join("、");
-  // 四段展示值先命名再拼串（原单行四个嵌套三元不可扫读）；展示文案逐字不变
-  const modeText = resolveMode(config) === "collab" ? "本机协作" : "远程专用";
   const sudoText = readSudoPass(config) ? "已配置" : config.sudoPrompt !== false && process.platform === "win32" ? "弹窗（未配置密码时）" : "未配置";
-  const allowText = resolveMode(config) === "collab" ? "（协作模式，本地全放行）" : Array.isArray(config.localAllow) && config.localAllow.length > 0 ? config.localAllow.length + " 个目录" : "无";
-  const summary = `host=${config.host}  root=${config.root ?? "(未设置)"}  模式=${modeText}` +
+  const summary = `host=${config.host}  root=${config.root ?? "(未设置)"}` +
     `  sudo提权=${sudoText}` +
-    `  本地放行=${allowText}` +
     `  主机档案=${profileList || "无"}`;
   const started = Date.now();
   const r = await sshRun(config, statusProbeCommand(config), { timeoutMs: 20000 });
@@ -388,7 +435,7 @@ function saveDefaultHost(old, params, target) {
   saveConfig(target, next);
   chmodIfSecret(target, next);
   return {
-    text: `已保存配置到 ${target}：\n${JSON.stringify(maskedHostSummary(next), null, 2)}\n主机档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}\n说明：配置 sudoPass 后 sudo 与 root-only 读写自动提权（密码仅经 stdin）；localAllow 目录内的本地操作放行。`,
+    text: `已保存配置到 ${target}：\n${JSON.stringify(maskedHostSummary(next), null, 2)}\n主机档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}\n说明：配置 sudoPass 后 sudo 与 root-only 读写自动提权（密码仅经 stdin）。`,
     isError: false,
   };
 }
@@ -409,6 +456,43 @@ async function toolSetConfig(params) {
   return saveDefaultHost(old, params, target);
 }
 
+// ---------- 可视化配置入口（configure）：agent 可主动发起弹窗配置或清空配置 ----------
+
+// setup：强制发起配置弹窗（不受 dismissed 锁限制——这是用户/agent 的显式意图），预填现有值；
+// clear：删除配置文件回到未配置状态，并重置 dismissed 锁（清空即意味着要重配）
+async function toolConfigure(params) {
+  const action = params.action === undefined ? "setup" : String(params.action);
+  if (action === "clear") {
+    const resolved = resolveConfig(process.cwd());
+    if (!resolved.path) {
+      return { text: "当前没有配置文件，无需清空。", isError: false };
+    }
+    unlinkSync(resolved.path);
+    configDialogDismissed = false;
+    return {
+      text: `已删除配置文件 ${resolved.path}，所有 remote-ssh 工具回到未配置状态。` +
+        `再次调用任一远程工具会弹出配置窗口；也可调用 configure（action:"setup"）主动发起。`,
+      isError: false,
+    };
+  }
+  if (action !== "setup") {
+    fail(`action 仅支持 "setup"（弹窗配置）或 "clear"（清空配置），收到「${action}」`);
+  }
+  const resolved = resolveConfig(process.cwd());
+  const answers = await promptConfigDialog({ host: resolved.config?.host ?? "", root: resolved.config?.root ?? "" });
+  if (!answers || !answers.host) {
+    fail("配置弹窗已取消或超时，未保存任何配置。需要时再次调用 configure（action:\"setup\"），或用 set_config 编程式配置");
+  }
+  const { target, entry, next } = saveDialogConfig(resolved, answers);
+  configDialogDismissed = false;
+  return {
+    text: `已保存配置到 ${target}：\n${JSON.stringify(maskedHostSummary(entry), null, 2)}` +
+      `\n主机档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}` +
+      `\n现在可以直接用 exec/read/task_start 等工具操作远程主机（未配置 sudo 时，命令带 sudo 会自动弹窗要密码）。`,
+    isError: false,
+  };
+}
+
 // ---------- 文件互传（本机 ⇄ 远程） ----------
 
 // 互传的 ssh 超时：大文件需要远超默认 25s 的窗口（DEVELOPMENT §3：互传 300s）
@@ -417,7 +501,7 @@ const TRANSFER_TIMEOUT_MS = 300000;
 const DOWNLOAD_MAX_FILES = 1000;
 
 async function toolUpload(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   if (typeof params.localPath !== "string" || params.localPath.trim() === "") {
     fail("缺少 localPath（本机源路径）");
   }
@@ -493,7 +577,7 @@ async function downloadSingleFile(config, remoteTarget, localAbs) {
 }
 
 async function toolDownload(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   if (typeof params.localPath !== "string" || params.localPath.trim() === "") {
     fail("缺少 localPath（本机目标路径）");
   }
@@ -506,10 +590,130 @@ async function toolDownload(params) {
   return downloadSingleFile(config, remoteTarget, localAbs);
 }
 
+// ---------- 远程屏幕截图（PNG 直传 MCP 图片回执；本机不落盘——远端仅瞬时落盘：各采集分支
+// /tmp 中转文件用完即删 + portal ~/图片 源文件读回即删，见 lib/screenshot.mjs） ----------
+
+// 截图的 ssh 超时：采集+级联探测是快路径，默认 25s 预算足够（连接 10s 上限 + 捕获瞬时；
+// portal 分支最坏等 6s 回执（lib/screenshot.mjs PORTAL_WAIT_SECONDS）+ 传输，仍在同一预算内）
+const SCREENSHOT_TIMEOUT_MS = DEFAULT_TIMEOUT_MS;
+// 原始字节上限（比 raw 通道的 256MB 通用上限紧得多）：截图超限说明分辨率/内容异常，
+// 引导降采样而不是硬塞进模型上下文
+const SHOT_BYTES_LIMIT_TEXT = `${Math.round(SHOT_MAX_BYTES / 1024 / 1024)}MB`;
+
+async function toolScreenshot(params) {
+  const { config } = await requireToolConfig(params);
+  const maxWidth = clamp(params.maxWidth ?? SHOT_DEFAULT_MAX_WIDTH, 0, 4096);
+  const r = await sshRun(config, screenshotCascadeScript({ display: params.display, maxWidth }), {
+    raw: true,
+    timeoutMs: SCREENSHOT_TIMEOUT_MS,
+  });
+  if (r.failed || r.code !== 0) {
+    // 分类文案是完整定形文案（含下一步动作与安装命令），走 fail() 单参形态
+    fail(parseScreenshotFailure(r.stderr, r.code));
+  }
+  if (r.truncated || r.stdoutBuf.length > SHOT_MAX_BYTES) {
+    fail(`截图原始字节超过 ${SHOT_BYTES_LIMIT_TEXT} 上限。请传 maxWidth 降采样（需远程有 ImageMagick），或降低远程屏幕分辨率后再试`);
+  }
+  if (!isPngImage(r.stdoutBuf)) {
+    fail("远端返回的字节流不是 PNG 图像（可能被会话横幅/告警污染）。请重试；若持续出现，改用 exec 检查远端截图工具行为");
+  }
+  const dims = pngImageDimensions(r.stdoutBuf);
+  const dimText = dims ? `${dims.width}x${dims.height}` : "未知尺寸";
+  return {
+    // 图片内容直传 MCP 回执：模型直接"看到"屏幕，本机不落盘（远端仅瞬时落盘：各采集分支
+    // /tmp 中转文件用完即删；portal 路径另在 ~/图片 瞬时落盘一张、python 读回后立即删除——
+    // portal 只认文件 URI，平台限制）
+    content: [
+      { type: "image", data: r.stdoutBuf.toString("base64"), mimeType: "image/png" },
+      {
+        type: "text",
+        text: `host=${config.host}：PNG ${dimText}，${r.stdoutBuf.length} 字节` +
+          (maxWidth > 0 ? `（降采样目标宽 ≤ ${maxWidth}px，需远程有 ImageMagick）` : "（原始尺寸）"),
+      },
+    ],
+    isError: false,
+  };
+}
+
+// ---------- 远程屏幕标注（annotate，0.17.0）：agent 教学指认——在用户正看着的物理屏幕上画标记 ----------
+
+// 预检（X 会话环境发现 + gi/cairo 依赖探测 + 屏幕尺寸）是秒级快路径（典型 1-3s）：15s 上限
+// + 3s 快速连接，病态挂起也在宿主 ~30s 预算内给启动段留足余量
+const ANNOTATE_PREFLIGHT_TIMEOUT_MS = 15000;
+// 启动段（含内联存活确认）：setsid 后台化 + sleep 1.5s 短窗 + tail 日志哨兵回传在同一条命令、
+// 同一次连接内完成（无第二次连接），典型 ~3-4s（标记自灭仍由覆盖窗内 GLib 超时负责）；
+// 预算核对：预检 15s + 启动 10s 上限 = 最坏 25s < 宿主 ~30s 工具预算
+const ANNOTATE_LAUNCH_TIMEOUT_MS = 10000;
+
+async function toolAnnotate(params) {
+  const { config } = await requireToolConfig(params);
+  // 参数校验：marks 必填/空数组/超限/宽高/label 越限的定形文案在 lib sanitizeMarks 单源（经
+  // handleRequest 的统一 catch 转换，与 fail() 单参形态同一可见通道）
+  const marks = sanitizeMarks(params.marks);
+  // durationMs 统一口径（E3，单源 lib annotateDuration）：非有限数回默认、有限数越界（含 0/负值）
+  // 钳制，任一调整都带注明进回执——不再出现"负值/NaN 静默回默认、正值越界才提示"的双标行为
+  const { ms: durationMs, note: durationNote } = annotateDuration(params.durationMs);
+  const imgW = Math.max(0, Math.round(Number(params.imgWidth) || 0));
+  const imgH = Math.max(0, Math.round(Number(params.imgHeight) || 0));
+  // a. 同步预检：env 发现 + 依赖探测一次完成，任一失败立即定形失败，不留悬进程
+  const pre = await sshRun(config, annotateEnvDiscoveryCommand(), {
+    timeoutMs: ANNOTATE_PREFLIGHT_TIMEOUT_MS,
+    connectTimeout: FAST_CONNECT_TIMEOUT,
+  });
+  if (pre.failed) fail("远程标注预检失败", pre, config);
+  // ssh 传输层自身故障（exit 255：连接/DNS/认证失败）走 fail() 形态 2（stderr + sshErrorHint），
+  // 不是"远程标注"的分类失败——只有发现脚本自身的分类退出码（61 无会话/62 缺依赖）才进 classify
+  if (pre.code === 255) fail("远程标注预检失败", pre, config);
+  if (pre.code !== 0) {
+    fail(classifyAnnotateFailure(pre.stderr, pre.code));
+  }
+  const env = parseAnnotateEnv(pre.stdout);
+  // b. setsid 脱离会话后台启动覆盖窗；命令尾部内联短窗存活确认（sleep+tail 同一次连接完成），
+  //    标记独立存活 durationMs 后自灭
+  const script = annotateOverlayScript({ marks, durationMs, imgWidth: imgW, imgHeight: imgH });
+  const r = await sshRun(config, annotateLaunchCommand({ script, display: env.display, xauthority: env.xauthority }), {
+    timeoutMs: ANNOTATE_LAUNCH_TIMEOUT_MS,
+    connectTimeout: FAST_CONNECT_TIMEOUT,
+  });
+  if (r.failed || r.code !== 0) fail("远程标注启动失败", r, config);
+  // c. SHOWN 门槛（false success 堵口，E4 轮 2）：SHOWN 事件缺席或有 Python traceback → 定形失败
+  //    并附日志关键行摘录，不再让"回执报成功、窗口从未显示"漏过（E4 真机教训：绑定缺席
+  //    AttributeError 即此形态——旧代码此处直接报成功）
+  const alive = parseAnnotateAlive(r.stdout);
+  if (!alive.shown || alive.traceback) fail(annotateAliveFailureMessage(alive));
+  // 成功回执：标记数、坐标（含物理换算）、时长、换算系数、自灭提示与诊断日志路径
+  const sx = imgW > 0 && env.screenW > 0 ? env.screenW / imgW : null;
+  const sy = imgH > 0 && env.screenH > 0 ? env.screenH / imgH : null;
+  const hasScale = sx !== null && sy !== null;
+  const scaleText = hasScale
+    ? `换算系数 sx=${sx.toFixed(3)}, sy=${sy.toFixed(3)}（图片 ${imgW}x${imgH} → 屏幕 ${env.screenW}x${env.screenH}）`
+    : imgW > 0 || imgH > 0
+      ? "远端屏幕尺寸不可得，坐标按物理像素解释（换算系数未知）"
+      : "未传 imgWidth/imgHeight，坐标按物理像素解释";
+  const markLines = marks
+    .map((m, i) => {
+      const phys = hasScale
+        ? ` → 物理 (${Math.round(m.x * sx)},${Math.round(m.y * sy)} ${Math.round(m.w * sx)}x${Math.round(m.h * sy)})`
+        : "";
+      return `#${i + 1} (${m.x},${m.y} ${m.w}x${m.h})${phys}${m.label !== "" ? ` 标注「${m.label}」` : ""}`;
+    })
+    .join("\n");
+  const logPath = /RS_ANNOTATE_LOG=(\S+)/.exec(r.stdout)?.[1] ?? "";
+  const text =
+    `已向 ${config.host} 的物理屏幕投送 ${marks.length} 个标注（红框+编号圆片，透明、点击穿透、不抢焦点；已确认窗口显示：SHOWN 事件在场）：\n` +
+    markLines +
+    `\n${scaleText}\n` +
+    `标注将在 ${Math.round(durationMs / 1000)} 秒后自动消退` +
+    (durationNote ? `（${durationNote}）` : "") +
+    "；如需复核效果可再调用 screenshot。" +
+    (logPath ? `\n（若未见标记，可 exec 查看诊断日志：${logPath}）` : "");
+  return { text, isError: false };
+}
+
 // ---------- 远程后台任务 ----------
 
 async function toolTaskStart(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   if (typeof params.command !== "string" || params.command.trim() === "") {
     fail("缺少 command");
   }
@@ -546,7 +750,7 @@ async function toolTaskStart(params) {
 const TASK_RESULT_GRACE_MS = 10000;
 
 async function toolTaskResult(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const waitMs = clamp(params.waitMs ?? TASK_RESULT_DEFAULT_WAIT_MS, 0, TASK_WAIT_MAX_SECONDS * 1000);
   const r = await sshRun(config, taskResultCommand(params.id, Math.round(waitMs / 1000), params.tail), {
     timeoutMs: waitMs + TASK_RESULT_GRACE_MS,
@@ -556,14 +760,14 @@ async function toolTaskResult(params) {
 }
 
 async function toolTaskLogs(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const r = await sshRun(config, taskLogsCommand(params.id, { tail: params.tail, offset: params.offset }));
   if (r.failed || r.code !== 0) fail(`获取任务日志失败`, r);
   return { text: `任务 ${params.id}：\n${r.stdout.trim()}`, isError: false };
 }
 
 async function toolTaskList(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const r = await sshRun(config, taskListCommand());
   if (r.failed || r.code !== 0) fail(`列出任务失败`, r);
   const tasks = parseTaskList(r.stdout);
@@ -574,7 +778,7 @@ async function toolTaskList(params) {
 }
 
 async function toolTaskStop(params) {
-  const { config } = requireToolConfig(params);
+  const { config } = await requireToolConfig(params);
   const r = await sshRun(config, taskStopCommand(params.id, { force: params.force === true, remove: params.remove === true }));
   if (r.failed || r.code !== 0) fail(`终止任务失败`, r);
   return { text: r.stdout.trim(), isError: false };
@@ -590,6 +794,8 @@ const handlers = {
   list: toolList,
   upload: toolUpload,
   download: toolDownload,
+  screenshot: toolScreenshot,
+  annotate: toolAnnotate,
   task_start: toolTaskStart,
   task_result: toolTaskResult,
   task_logs: toolTaskLogs,
@@ -597,6 +803,7 @@ const handlers = {
   task_stop: toolTaskStop,
   status: toolStatus,
   set_config: toolSetConfig,
+  configure: toolConfigure,
   clear_sudo_cache: toolClearSudoCache,
 };
 
@@ -632,8 +839,12 @@ async function handleRequest(msg) {
       return;
     }
     try {
-      const { text, isError } = await handler(msg.params?.arguments ?? {});
-      respond(msg.id, { result: { content: [{ type: "text", text }], isError: Boolean(isError) } });
+      const out = await handler(msg.params?.arguments ?? {});
+      // 回执通路支持 content 数组（screenshot 的图片+元信息回执）；其余工具仍是单一 text
+      const content = Array.isArray(out.content)
+        ? out.content
+        : [{ type: "text", text: out.text }];
+      respond(msg.id, { result: { content, isError: Boolean(out.isError) } });
     } catch (err) {
       // 唯一 isError 转换点：所有"工具失败"类 throw（fail() 的三种形态 + lib 校验构建器的定形
       // Error，如 assertTaskId/resolveRemotePath/applyEditReplacement）在此统一转为 isError 回执。

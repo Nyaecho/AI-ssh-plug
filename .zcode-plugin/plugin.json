@@ -1,7 +1,7 @@
 {
   "name": "remote-ssh",
-  "version": "0.14.0",
-  "description": "通过 SSH 把 ZCode 的命令执行与文件操作全部转发到远程主机：MCP 提供 exec/read/write/edit/glob/grep/upload/download 远程工具，钩子拦截本地 Bash/文件工具。本地无需开发环境，远程只承担命令本身的算力。",
+  "version": "0.17.0",
+  "description": "agent 的 SSH 通道工具：传入 bash 命令即可在远程执行，附带远程文件读写/编辑/搜索、本机⇄远程互传、后台任务与完成唤醒、远程屏幕截图直传、屏幕标注指认、sudo 弹窗提权、多主机档案。不拦截不引导任何本地操作，会话按需调用；未配置时自动弹出可视化配置窗口。",
   "author": {
     "name": "Local developer"
   },

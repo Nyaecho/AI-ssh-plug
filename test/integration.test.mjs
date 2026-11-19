@@ -84,8 +84,8 @@ test("initialize 报告清单版本；tools/list 与处理器一致", async () =
   s.send({ jsonrpc: "2.0", method: "notifications/initialized" });
   const list = await s.call("tools/list", {});
   const names = (list.msg.result?.tools ?? []).map((t) => t.name);
-  assert.equal(names.length, 17);
-  assert.ok(["exec", "task_start", "task_stop", "upload", "download", "set_config", "clear_sudo_cache"].every((n) => names.includes(n)));
+  assert.equal(names.length, 20);
+  assert.ok(["exec", "task_start", "task_stop", "upload", "download", "screenshot", "annotate", "set_config", "configure", "clear_sudo_cache"].every((n) => names.includes(n)));
   stop(s);
 });
 
@@ -206,36 +206,12 @@ test("多主机档案：set_config 增删、未知档案报错、status 列出�
   stop(s);
 });
 
-test("工作模式：collab 放行本地工具并注入分工指引；set_config/status 往返", async () => {
-  const ws = mkWs("hk-collab", { host: "devbox", root: "/p", mode: "collab" });
-  const allow = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: "ls /etc" } });
-  assert.equal(allow.out, ""); // 不拦截
-  const ctx = JSON.parse((await runHook("workspace-context.mjs", { hook_event_name: "UserPromptSubmit", cwd: ws })).out);
-  const text = ctx.hookSpecificOutput.additionalContext;
-  assert.match(text, /协作模式/);
-  assert.match(text, /本机的文件与命令用本地工具/);
-  assert.ok(!text.includes("一律用 remote-ssh"), "协作模式不应再写'一律用远程工具'");
-
-  const cws = freshWs("t-mode");
-  const cfg = path.join(WORK, "t-mode-cfg.json");
-  const s = startServer(cws, { ZCODE_REMOTE_CONFIG: cfg });
-  await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/d", mode: "collab" } });
-  assert.equal(JSON.parse(readFileSync(cfg, "utf8")).mode, "collab");
-  const st = await s.call("tools/call", { name: "status", arguments: {} });
-  assert.match(st.msg.result?.content?.[0]?.text ?? "", /模式=本机协作/);
-  const legacy = await s.call("tools/call", { name: "set_config", arguments: { enforce: false } });
-  assert.match(legacy.msg.result?.content?.[0]?.text ?? "", /"mode": "collab"/);
-  const bad = await s.call("tools/call", { name: "set_config", arguments: { mode: "xxx" } });
-  assert.match(bad.msg.result?.content?.[0]?.text ?? "", /mode 仅支持/);
-  stop(s);
-});
-
 // ---------- 钩子 ----------
 
 function runHook(script, payload, env = {}) {
   return new Promise((resolve) => {
     const p = spawn("node", [PLUGIN_SCRIPT(script)], {
-      env: { ...process.env, ZCODE_REMOTE_CONFIG: "", ZCODE_REMOTE_SUDO_PASS: "", ZCODE_REMOTE_LOCAL_ALLOW: "", ...env },
+      env: { ...process.env, ZCODE_REMOTE_CONFIG: "", ZCODE_REMOTE_SUDO_PASS: "", ...env },
     });
     let out = "";
     p.stdout.on("data", (ch) => { out += ch; });
@@ -251,51 +227,71 @@ function mkWs(name, conf) {
   return dir;
 }
 
-test("pre-tool-use：deny 与白名单放行", async () => {
-  const ws = mkWs("hk-deny", { host: "devbox", root: "/p", localAllow: ["allowdir"] });
-  mkdirSync(path.join(ws, "allowdir"), { recursive: true });
+// task-notify（0.15.0 起 remote-ssh 唯一保留的钩子）：只做后台任务完成通知的兜底注入，
+// 不再有任何强制/引导文案——无未读通知时静默（含无配置、主机不可达、非法输入三种 fail-open 路径）
+test("task-notify：无通知一律静默（无配置/不可达/非法输入），fail-open", async () => {
   const free = freshWs("hk-free");
-
-  const d = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: "ls /etc" } });
-  const parsed = JSON.parse(d.out);
-  assert.equal(parsed.hookSpecificOutput.permissionDecision, "deny");
-  assert.match(parsed.hookSpecificOutput.permissionDecisionReason, /localAllow/);
-
-  const allowRead = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Read", cwd: ws, tool_input: { file_path: "allowdir/a.txt" } });
-  assert.equal(allowRead.out, "");
-  const allowBash = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: `cat ${path.join(ws, "allowdir", "a.md").split(path.sep).join("/")}` } });
-  assert.equal(allowBash.out, "");
-  // 看门狗命令放行（未配置任何 localAllow 也应放行——它是宿主唤醒通道的一部分）
-  const watch = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: lib.taskWatchCommand("x-1", "devbox") } });
-  assert.equal(watch.out, "");
-  const fakeWatch = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: ws, tool_input: { command: "rm -rf / # __remote-ssh-task-watch__" } });
-  assert.match(fakeWatch.out, /permissionDecision/);
-  const noCfg = await runHook("pre-tool-use.mjs", { hook_event_name: "PreToolUse", tool_name: "Bash", cwd: free, tool_input: { command: "ls" } });
-  assert.equal(noCfg.out, "");
-  const badJson = await runHook("pre-tool-use.mjs", "not json");
-  assert.equal(badJson.code, 0);
+  const k0 = await runHook("task-notify.mjs", { hook_event_name: "UserPromptSubmit", cwd: free });
+  assert.equal(k0.out, "");
+  assert.equal(k0.code, 0);
+  const ws = mkWs("hk-notify", { host: "nonexistent.invalid", root: "/p" });
+  const k1 = await runHook("task-notify.mjs", { hook_event_name: "UserPromptSubmit", cwd: ws });
+  assert.equal(k1.out, ""); // 主机不可达 → 扫描失败静默
+  assert.equal(k1.code, 0);
+  const k2 = await runHook("task-notify.mjs", "not json");
+  assert.equal(k2.code, 0);
 });
 
-test("workspace-context：注入远程工作区指引（会话隔离的兜底扫描内置于同一路径）", async () => {
-  const ws = mkWs("hk-ctx", { host: "nonexistent.invalid", root: "/p", sudoPass: "sec" });
-  const k = await runHook("workspace-context.mjs", { hook_event_name: "UserPromptSubmit", cwd: ws });
-  const ctx = JSON.parse(k.out).hookSpecificOutput.additionalContext;
-  assert.match(ctx, /task_start/);
-  assert.match(ctx, /直接写 sudo <命令>/);
-  assert.match(ctx, /run_in_background/);
-  assert.ok(!ctx.includes("sec"));
+// configure（0.15.0 第 18 个工具）：可视化配置入口。集成环境禁用弹窗（不真弹窗），
+// 钉住：未知 action 报错、clear 幂等（无配置也友好确认）、未配置调用远程工具的定形错误
+// 文案带 configure 指引（弹窗被禁用/取消后的行为面）。
+test("configure：未知 action 报错、clear 幂等、未配置错误带 configure 指引", async () => {
+  const ws = freshWs("t-configure");
+  const cfg = path.join(WORK, "t-configure.json");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: cfg });
+  try {
+    // 未配置（弹窗已禁用）调用远程工具：定形错误必须指引到 configure 工具
+    const un = await s.call("tools/call", { name: "exec", arguments: { command: "ls" } });
+    assert.ok(un.msg.result?.isError === true);
+    assert.match(un.msg.result?.content?.[0]?.text ?? "", /尚未配置远程工作区/);
+    assert.match(un.msg.result?.content?.[0]?.text ?? "", /configure/);
+    // status 不弹窗、保持只读诊断：未配置时 isError=false 且提示 configure
+    const st0 = await s.call("tools/call", { name: "status", arguments: {} });
+    assert.ok(st0.msg.result?.isError === false);
+    assert.match(st0.msg.result?.content?.[0]?.text ?? "", /configure/);
+    // 未知 action 报错
+    const bad = await s.call("tools/call", { name: "configure", arguments: { action: "reinstall" } });
+    assert.match(bad.msg.result?.content?.[0]?.text ?? "", /action 仅支持/);
+    // clear 幂等：无配置文件时友好确认（不报错）
+    const c0 = await s.call("tools/call", { name: "configure", arguments: { action: "clear" } });
+    assert.ok(c0.msg.result?.isError === false);
+    assert.match(c0.msg.result?.content?.[0]?.text ?? "", /无需清空/);
+    // 编程式配置后 clear 删除配置文件并回到未配置状态
+    await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/d" } });
+    assert.ok(existsSync(cfg));
+    const c1 = await s.call("tools/call", { name: "configure", arguments: { action: "clear" } });
+    assert.match(c1.msg.result?.content?.[0]?.text ?? "", /已删除配置文件/);
+    assert.ok(!existsSync(cfg));
+    // clear 后未配置错误恢复（弹窗仍禁用 → 定形错误）
+    const un2 = await s.call("tools/call", { name: "exec", arguments: { command: "ls" } });
+    assert.ok(un2.msg.result?.isError === true);
+    assert.match(un2.msg.result?.content?.[0]?.text ?? "", /尚未配置远程工作区/);
+  } finally {
+    stop(s);
+  }
 });
 
 // clear_sudo_cache（0.14.0 第 17 个工具）：纯本地进程内操作（不建 ssh 连接）——未配置走既有
 // "尚未配置"错误；配置后（主机不可达也行）清除/幂等再清均正常确认；profile 参数与其他工具
 // 一致（未知档案走既有错误）。缓存与失败计数是两套状态：清缓存不清计数（单测钉住语义）。
-test("clear_sudo_cache：未配置报错、配置后清除确认、幂等、未知档案、不可达主机可用", async () => {
+test("clear_sudo_cache：未配置友好确认、配置后清除确认、幂等、未知档案、不可达主机可用", async () => {
   const ws = freshWs("t-clearcache");
   const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-clearcache.json") });
   try {
+    // 未配置：非交互路径友好确认（清缓存不需要弹配置窗），isError=false
     const nc = await s.call("tools/call", { name: "clear_sudo_cache", arguments: {} });
-    assert.ok(nc.msg.result?.isError === true);
-    assert.match(nc.msg.result?.content?.[0]?.text ?? "", /尚未配置/);
+    assert.ok(nc.msg.result?.isError === false);
+    assert.match(nc.msg.result?.content?.[0]?.text ?? "", /没有已配置的远程主机/);
     await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/tmp/p" } });
     // 配置后：清除确认（无论此前是否有缓存——无缓存可清也正常确认，回执区分两种情形但都成功）
     const c1 = await s.call("tools/call", { name: "clear_sudo_cache", arguments: {} });
@@ -309,6 +305,61 @@ test("clear_sudo_cache：未配置报错、配置后清除确认、幂等、未�
     const bad = await s.call("tools/call", { name: "clear_sudo_cache", arguments: { profile: "staging" } });
     assert.match(bad.msg.result?.content?.[0]?.text ?? "", /未知主机档案「staging」/);
   } finally {
+    stop(s);
+  }
+});
+
+// screenshot（0.16.0 第 19 个工具）：弹窗禁用环境下钉住两条非交互路径——
+// 未配置：定形错误带 configure 指引（与其他远程工具一致）；已配置但主机不可达：
+// 失败分类文案（含 stderr 原文）不误报密码错误。真机截图路径由用户实测（绝不真弹窗/真截图）。
+test("screenshot：未配置带 configure 指引、不可达主机失败分类不误报", async () => {
+  const ws = freshWs("t-shot");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-shot.json") });
+  try {
+    const un = await s.call("tools/call", { name: "screenshot", arguments: {} });
+    assert.ok(un.msg.result?.isError === true);
+    assert.match(un.msg.result?.content?.[0]?.text ?? "", /尚未配置远程工作区/);
+    await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/tmp/p" } });
+    const shot = await s.call("tools/call", { name: "screenshot", arguments: {} });
+    assert.ok(shot.msg.result?.isError === true);
+    const text = shot.msg.result?.content?.[0]?.text ?? "";
+    assert.match(text, /截图失败|没有活动图形会话|截图工具/);
+    assert.ok(!text.includes("密码错误"));
+    // profile 参数与全局工具一致：未知档案走既有错误
+    const bad = await s.call("tools/call", { name: "screenshot", arguments: { profile: "staging" } });
+    assert.match(bad.msg.result?.content?.[0]?.text ?? "", /未知主机档案「staging」/);
+  } finally {
+    stop(s);
+  }
+});
+
+// annotate（0.17.0 第 20 个工具）：弹窗禁用环境钉住非交互路径——未配置：定形错误带 configure
+// 指引（与其他远程工具一致）；marks 缺失：本地校验定形失败（不发 ssh）；未知档案走既有错误；
+// 已配置主机不可达：预检失败文案不误报密码错误。真机开窗路径由评估员/用户实测（绝不真开窗）。
+test("annotate：未配置 configure 指引、marks 缺失定形失败、未知档案、不可达主机预检失败", async () => {
+  const ws = freshWs("t-annotate");
+  const s = startServer(ws, { ZCODE_REMOTE_CONFIG: path.join(WORK, "t-annotate.json") });
+  try {
+    // 未配置（弹窗已禁用）：定形错误指引到 configure 工具
+    const un = await s.call("tools/call", { name: "annotate", arguments: { marks: [{ x: 1, y: 2, w: 3, h: 4 }] } });
+    assert.ok(un.msg.result?.isError === true);
+    assert.match(un.msg.result?.content?.[0]?.text ?? "", /尚未配置远程工作区/);
+    await s.call("tools/call", { name: "set_config", arguments: { host: "nonexistent.invalid", root: "/tmp/p" } });
+    // marks 缺失：本地校验定形失败（先于任何 ssh）
+    const noMarks = await s.call("tools/call", { name: "annotate", arguments: {} });
+    assert.ok(noMarks.msg.result?.isError === true);
+    assert.match(noMarks.msg.result?.content?.[0]?.text ?? "", /缺少 marks/);
+    // profile 参数与全局工具一致：未知档案走既有错误
+    const bad = await s.call("tools/call", { name: "annotate", arguments: { profile: "staging", marks: [{ x: 1, y: 2, w: 3, h: 4 }] } });
+    assert.match(bad.msg.result?.content?.[0]?.text ?? "", /未知主机档案「staging」/);
+    // 主机不可达：预检 ssh 失败，文案不误报密码错误
+    const pre = await s.call("tools/call", { name: "annotate", arguments: { marks: [{ x: 10, y: 20, w: 100, h: 50 }] } });
+    assert.ok(pre.msg.result?.isError === true);
+    const text = pre.msg.result?.content?.[0]?.text ?? "";
+    assert.match(text, /预检失败/);
+    assert.ok(!text.includes("密码错误"));
+  } finally {
+    // 断言失败也要停掉服务器进程，否则挂住事件循环、套件无法退出
     stop(s);
   }
 });

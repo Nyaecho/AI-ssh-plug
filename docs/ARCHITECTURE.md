@@ -8,11 +8,12 @@
 ┌─ ZCode 宿主 ───────────────────────────────────────────────────────────────────┐
 │  主代理 / 子代理                                                               │
 │    │ 本地工具(Bash/Read/Write/Edit/ApplyPatch/Glob/Grep)   远程工具(mcp__*)    │
+│    │ （插件永不触碰本地工具——会话按用户意图自由选边）                            │
 └────┼──────────────────────────────┼────────────────────────────────────────────┘
-     │ PreToolUse 钩子               │ MCP (stdio JSON-RPC)
-     ▼                              ▼
-  scripts/pre-tool-use.mjs      scripts/mcp-server.mjs   ← 并发分发
-  scripts/workspace-context.mjs   │ 工具契约: scripts/tool-defs.mjs
+     │ UserPromptSubmit/            │ MCP (stdio JSON-RPC)
+     │ SessionStart 钩子            ▼
+  scripts/task-notify.mjs       scripts/mcp-server.mjs   ← 并发分发
+  （仅任务完成通知兜底）          │ 工具契约: scripts/tool-defs.mjs
                                   ▼
      │ 全部复用                lib/（领域逻辑，纯函数为主）
      ▼                              │
@@ -24,8 +25,8 @@
 
 三条设计主线，理解它们就理解了整个插件：
 
-1. **引导 + 强制**：钩子把本地工具的调用 deny 掉并在理由中给出对应远程工具（引导），
-   同时 MCP 提供完整的远程等价工具（能力），两者缺一不可。
+1. **按需调用的纯工具**：插件不拦截、不引导 agent 的任何本地操作（0.15.0 移除全部强制钩子）——
+   会话按用户意图自由选择本地工具或本插件的远程工具；唯一保留的钩子是后台任务完成通知的兜底注入。
 2. **宿主进程内零状态**：MCP 服务器与钩子都是短命/无状态进程，一切持久状态放两处——
    本地 `<workspace>/.zcode/remote-workspace.json`（配置）与远程 `~/.remote-ssh-tasks/`（任务）。
    服务器重启、会话重开、断网都不丢语义。
@@ -36,9 +37,8 @@
 
 | 进程 | 生命周期 | 职责 |
 | --- | --- | --- |
-| `mcp-server.mjs` | 宿主启动插件时拉起，常驻 | 并发处理 tools/call；把参数编译为 ssh 命令；版本号从清单读取 |
-| `pre-tool-use.mjs` | 每次工具调用一次 | 解析 stdin 载荷 → 查配置 → 白名单放行或 deny（fail-open） |
-| `workspace-context.mjs` | 每条用户消息 / 会话启动 | 注入远程工作区上下文、未读任务通知（按工作区隔离）、远程项目简报 |
+| `mcp-server.mjs` | 宿主启动插件时拉起，常驻 | 并发处理 tools/call；把参数编译为 ssh 命令；未配置时弹可视化配置窗；版本号从清单读取 |
+| `task-notify.mjs` | 每条用户消息 / 会话启动 | 仅注入本工作区"已完成未读"的后台任务完成通知（其余一律静默，fail-open） |
 
 钩子的三条铁律：**fail-open**（任何异常都放行/静默，绝不把会话卡死）、**输出严格 schema**
 （只输出文档认可的键）、**无副作用优先**（需要 ssh 的路径都有超时上限）。
@@ -52,8 +52,10 @@ common.mjs ── 桶导出（外部唯一入口，防内部路径耦合）
  ├── ssh.mjs         唯一的 ssh 执行器 + 错误解读 sshErrorHint + sudo 认证失败判定（→ format）
  ├── remote-fs.mjs   远程路径/引用/文件原语(put/get/find)/简报/并发指纹 （→ config, ssh）
  ├── sudo.mjs        exec 的 sudo 前奏 + {{SUDO_PASS}} 占位符 + 密码验证探针命令（→ config, remote-fs）
- ├── local-allow.mjs 本地白名单（localAllow/内置可视化目录）      （依赖：仅 node:path）
+ ├── prompt.mjs      sudo 密码弹窗 + 连接配置弹窗 + 弹窗密码缓存/失败计数/有效密码解析（依赖：node 内置 + config/ssh/log）
  ├── transfer.mjs    本地目录递归枚举 walkLocal                  （依赖：仅 node 内置）
+ ├── screenshot.mjs  远程屏幕截图（级联命令构建/portal 脚本构建/失败分类/PNG 元信息）（依赖：仅 node 内置）
+ ├── annotate.mjs    远程屏幕标注（GTK3 覆盖窗脚本构建/标记消毒/X 会话环境发现/失败分类）（依赖：仅 node 内置）
  ├── prompt.mjs      sudo 密码本机弹窗（WinForms→CredUI 兜底）+ 探针三态判定 + 连续失败计数（→ config, ssh, log）
  ├── probe.mjs       status 探针命令构建与输出解析               （→ remote-fs）
  ├── log.mjs         进程级诊断日志（统一 [remote-ssh] stderr 外壳）（依赖：无 import）
@@ -112,7 +114,7 @@ task_start → 排他 mkdir ~/.remote-ssh-tasks/<id>/ → 写 cmd/owner（工作
              → 立即返回 id + 看门狗命令
 看门狗（主通道）→ 模型用宿主 Bash 后台任务执行 taskWatchCommand（本地 ssh 阻塞等 exit 文件）
              → 任务完成 → 本地 ssh 退出 → 宿主原生"后台任务结束唤醒"机制唤醒 agent
-             → PreToolUse 钩子对该命令模式放行（^ssh 开头 + __remote-ssh-task-watch__ 标记，双条件）
+             → （0.15.0 起无拦截钩子：看门狗 Bash 命令由 agent 以宿主后台方式直接执行，无需放行）
 task_result → 有界轮询 exit 文件（≤25s，适配宿主 ~30s 工具超时）→ 顺带写 ack
 UserPromptSubmit/SessionStart → taskNotifySweepCommand（按 owner=工作区指纹过滤，会话不串扰）
              → 未读通知兜底注入
@@ -123,6 +125,51 @@ UserPromptSubmit/SessionStart → taskNotifySweepCommand（按 owner=工作区�
 upload:   本地 fs 读取 → putFileCommand → ssh stdin（sudo 时 sudo tee，可 root-only）→ 远程文件
 download: getFileCommand → ssh stdout raw 字节（256MB 上限）→ 远端成功后才落本地（失败不产生文件）
 目录递归:  walkLocal（本地）/ findFilesCommand（远程）+ 逐文件传输，默认跳过 .git/node_modules
+```
+
+### 4.5 annotate（屏幕标注，画在用户正看的物理屏幕上，0.17.0）
+```
+marks 消毒（sanitizeMarks：有限数校验/取整/label 控制字符剔除 + JSON 字面量编码）
+→ 预检 sshRun（一次完成，典型 1-3s）：X 会话环境发现级联（ps 找 Xwayland/Xorg 一行拿
+  DISPLAY+-auth → /tmp/.X11-unix 兜底 → XAUTHORITY glob 兜底）
+  + python 依赖分级探测（gi → cairo → Region 外来类型转换 → 屏幕尺寸）
+    ├─ 无会话（exit 61）/缺依赖（exit 62）→ classifyAnnotateFailure 定形失败（apt 指引，不静默安装）
+    └─ ssh 自身故障（exit 255）→ fail() 形态 2（stderr + sshErrorHint）
+→ 覆盖窗脚本是 lib 纯函数产物（GTK3 经 XWayland 定位小窗：真透明/点击穿透/不抢焦点/
+  几何自钳制屏内+画布平移/GLib 超时自灭；marks 坐标按 屏幕/图片 尺寸等比换算）
+→ setsid 后台启动（第二次 sshRun 内联 sleep 1.5s 短窗 + 日志哨兵回传做 SHOWN 存活确认，
+  false success 堵口：SHOWN 缺席/有 traceback → 定形失败附日志摘录；SIGHUP 不及）
+→ DURATION_S 秒后自灭
+```
+
+### 4.6 screenshot（远程屏幕截图，PNG 走 ssh stdout 直传，0.16.0 引入 / 0.17.0 GNOME 分支换 portal / 0.17.x E3 管道堵口+会话类型守卫）
+```
+maxWidth/display → screenshotCascadeScript()（级联脚本，诊断只走 stderr、PNG 只走 stdout——raw 通道
+纯净是 base64 直传的前提）：macOS screencapture → Wayland grim → X11 import/maim/scrot（E3 起
+  仅纯 X11 会话尝试：Wayland 信号在场（WAYLAND_DISPLAY 或 wayland socket，级联内单源为 WL）时
+  整段跳过——XWayland rootless 根窗口不含真实桌面，免 cookie 配置下会抓到空图的合法 PNG 假成功；
+  纯 X11 会话行为不变；grim 失败/缺席落到 portal 兜底，全程不再碰 X11 采集器）
+→ GNOME/Wayland 桌面：xdg-desktop-portal 非交互截图（原 gdbus 直连 org.gnome.Shell.Screenshot 在
+  GNOME 47+/50 被封杀——真机实证 AccessDenied——整体替换；portal 是标准接口且桌面无关，真机验证
+  非沙盒进程 interactive:false 无弹窗直接成功。会话总线 socket 在场才尝试，无会话主机落到
+  no-session 分类不误报 portal 依赖问题）
+  portal 段：python 脚本（screenshotPortalScript 经单引号 heredoc 逐字内嵌，stdout 纪律同上——
+  诊断只走 stderr 标记 SHOT_MARK+PORTAL_MARK_*）按标准异步协议拿 file:// URI → unquote → 读
+  ~/图片 下的 PNG → 写 stdout → 立即删源文件（portal 只认文件 URI、无法流式——远端瞬时落盘
+  一张的例外，0.17.0 事实性登记）
+  E3 管道堵口（0.17.x）：POSIX sh 无 pipefail，`采集器 | finish` 管道退出码取自 finish（cat），
+  采集器失败被吞成"exit 0 + 空 stdout"假成功（isPng 报"不是 PNG"掩盖真实根因，且 `&& exit 0`
+  提前结束级联，后续分支/portal 兜底永不尝试）——portal 分支"/tmp 中转文件让失败码原样传播"的
+  既有先例推广到全部采集分支：采集器原生写 $T（mktemp 瞬时文件，用完即删）+ finish < "$T"，
+  采集退出码可判定；成功路径仍走 finish→stdout，stdout 纯净性契约不变
+→ 失败（标记/退出码双判据）→ parseScreenshotFailure 定形文案（no-session/xauth 形态逐字节不变；
+  no-tool 文案按会话类型枚举尝试集并注明 Wayland 跳过 X11 采集器属预期 +
+  portal 形态族：被拒/取消/超时/拿不到文件/缺 python3-gi，常量两端同源 +
+  E3 capture-failed 形态（exit 67，标记 capture-failed: <采集器名>）：采集器在场但真实失败——
+  指引换装其他采集器或走 portal 备胎；置于 xauth 形态之后，会话权限类根因仍优先命中 xauth 文案；
+  终判序 no-session(61) → capture-failed(67) → no-tool(60)）
+→ 成功：stdoutBuf 过 15MB 上限 + isPng 签名校验（防会话横幅污染）→ base64 进 MCP 图片回执
+  （本机不落盘；远端仅两类瞬时落盘：各采集分支 /tmp 中转文件用完即删 + portal ~/图片 源文件读回即删）
 ```
 
 ## 5. 设计决策与权衡
@@ -137,6 +184,9 @@ download: getFileCommand → ssh stdout raw 字节（256MB 上限）→ 远端�
 | 乐观并发（cksum） | 远程文件锁 | 无需额外状态与租约；代价是冲突方重做一次，保守但正确 |
 | 任务登记在远程文件系统 | 内存/数据库 | 天然跨会话/跨进程持久，任何 ssh 都能查；代价是主机重启丢失运行中任务（可接受） |
 | 钩子 fail-open | fail-closed | 插件故障不应殃及整个会话；拦截是增强而非安全边界（安全边界在 ssh 权限本身） |
+| GNOME 截图走 xdg-desktop-portal 备胎 | org.gnome.Shell.Screenshot dbus 直连 | GNOME 47+/50 封杀直连（真机 AccessDenied 实证），portal 是标准接口且桌面无关；代价是远端瞬时落盘一张（读回即删——portal 只认文件 URI、无法流式，0.17.0 事实性登记） |
+| 截图采集统一"写 /tmp 瞬时文件 + finish < $T"（E3） | `采集器 \| finish` 管道直传 stdout | POSIX sh 无 pipefail，管道退出码取自 finish（cat），采集器失败被吞成"exit 0 + 空 stdout"假成功（isPng 报"不是 PNG"掩盖根因、portal 兜底永不尝试）；中转文件让采集退出码可判定（scrot/portal 分支先例推广）；代价是每分支一次 mktemp（用完即删，README/§4.6 落盘登记口径一致） |
+| Wayland 会话跳过 X11 采集器（E3，WL 单源判据） | 无守卫先试 import | XWayland rootless 根窗口不含真实桌面，免 cookie 配置下 import 抓到空图/X 窗口图的合法 PNG 假成功（isPng 拦不住）；守卫只作用于 Wayland 信号在场的机器，纯 X11 行为不变；判据单源使分支 2/3 互斥完备，无漂移面 |
 
 ## 6. 安全不变量（修改代码时必须保持）
 
@@ -145,5 +195,6 @@ download: getFileCommand → ssh stdout raw 字节（256MB 上限）→ 远端�
    工具回执、status 输出、钩子输出、日志。
 2. **拼进远程 shell 的任何动态 id/路径必须过 `shQuote` 或白名单正则**（任务 id：`^[A-Za-z0-9._-]{1,80}$`）。
 3. **远程路径必须经 `resolveRemotePath`**（拒绝 Windows 路径、相对路径需 root）。
-4. **本地白名单是便捷性设计，不是安全边界**；`enforce=false` 时本地文件（含 sudoPass）可被读取，需文档提示。
+4. **配置文件含 sudo 密码时是明文**（chmod 600 + 回执脱敏是既有缓解）；插件不拦截本地工具，
+   本地进程读配置文件不受插件约束——凭据落盘与否由用户在 sudoPass/NOPASSWD/弹窗间自行权衡。
 5. **首连自动接受主机指纹**（accept-new）；指纹变化会触发明确指引而非静默重写。

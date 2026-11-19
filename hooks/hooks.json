@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/workspace-context.mjs\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/task-notify.mjs\"",
             "timeout": 30
           }
         ]
@@ -16,19 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/workspace-context.mjs\"",
-            "timeout": 20
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "^(Bash|Read|Write|Edit|ApplyPatch|Glob|Grep)$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/pre-tool-use.mjs\"",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/task-notify.mjs\"",
             "timeout": 20
           }
         ]
