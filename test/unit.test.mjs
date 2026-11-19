@@ -1195,7 +1195,11 @@ test("annotateOverlayScript：label 字面量消毒、换算系数、自钳制�
   // 抛 TypeError、被脚本内 except 吞掉只打 SHAPE-FAIL，空 input shape 从未生效，覆盖窗反而拦截用户点击
   assert.ok(s.includes("input_shape_combine_region(cairo.Region(), 0, 0)"), "input shape 必须是三参签名");
   assert.ok(!s.includes("input_shape_combine_region(cairo.Region())"), "二参旧形态必须绝迹");
-  assert.ok(s.includes("set_accept_focus(False)"));
+  // E5 防回归：窗口必须是 POPUP(override-redirect)——WM 管理窗口被 mutter 工作区约束钳离真实位置
+  // （贴顶标注实测偏移 ~33px），WM 提示族（keep_above/accept_focus/type_hint 等）必须绝迹
+  assert.ok(s.includes("Gtk.Window(type=Gtk.WindowType.POPUP)"), "覆盖窗必须是 POPUP(override-redirect) 窗");
+  assert.ok(!s.includes("set_accept_focus("), "WM 提示族对 OR 窗无意义，必须绝迹");
+  assert.ok(!s.includes("set_type_hint("), "WM 提示族对 OR 窗无意义，必须绝迹");
   assert.ok(s.includes("set_source_rgba(0.0, 0.0, 0.0, 0.0)"));
   assert.ok(s.includes("RGBA-VISUAL:missing"));
   assert.ok(s.includes("GLib.timeout_add_seconds"));
