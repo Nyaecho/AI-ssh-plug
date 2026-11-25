@@ -84,4 +84,4 @@ rssh --set host=<别名> [root=/远程/绝对/路径]    # 向用户要主机与
 # 然后重跑刚才的 rssh 命令继续原任务（配置按工作区自动解析）
 ```
 
-弹窗配置（可选）：`node "<插件路径>/bin/rssh.mjs" config`；代配置引导用户输入 `/remote-setup <host> [root]`。
+弹窗配置（可选）：`node "<插件路径>/bin/rssh.mjs" config`（弹窗由用户填写 host 与远程根目录）。
