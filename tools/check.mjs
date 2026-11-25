@@ -28,7 +28,7 @@ for (const dir of dirs) {
 }
 
 // 2. JSON 校验
-const jsonFiles = [".zcode-plugin/plugin.json", "hooks/hooks.json", "package.json", "../marketplace.json"];
+const jsonFiles = [".zcode-plugin/plugin.json", "package.json", "../marketplace.json"];
 const json = {};
 for (const rel of jsonFiles) {
   const abs = path.join(ROOT, rel);

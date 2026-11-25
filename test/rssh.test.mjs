@@ -238,3 +238,23 @@ test("shotDefaultName：HHmmss 时间名", () => {
   assert.match(n, /^\d{6}$/);
   assert.equal(n, "090503");
 });
+
+// ---------- 手册用户级安装 ----------
+test("ensureSkillInstall：首装/幂等/内容更新/源缺失静默", () => {
+  const home = tmpHome();
+  const plug = path.join(home, "plug");
+  mkdirSync(path.join(plug, "skills", "remote-ssh"), { recursive: true });
+  writeFileSync(path.join(plug, "skills", "remote-ssh", "SKILL.md"), "# 手册 v1\n", "utf8");
+  assert.equal(lib.ensureSkillInstall(plug, { home }), true);
+  const dest = path.join(home, ".zcode", "skills", "remote-ssh", "SKILL.md");
+  assert.equal(readFileSync(dest, "utf8"), "# 手册 v1\n");
+  // 幂等
+  assert.equal(lib.ensureSkillInstall(plug, { home }), false);
+  // 内容更新
+  writeFileSync(path.join(plug, "skills", "remote-ssh", "SKILL.md"), "# 手册 v2\n", "utf8");
+  assert.equal(lib.ensureSkillInstall(plug, { home }), true);
+  assert.equal(readFileSync(dest, "utf8"), "# 手册 v2\n");
+  // 源缺失静默
+  assert.equal(lib.ensureSkillInstall(path.join(home, "no-such"), { home }), false);
+  rmSync(home, { recursive: true, force: true });
+});

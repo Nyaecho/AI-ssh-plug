@@ -7,7 +7,7 @@
 - **不强制、不接管**：插件不拦截、不引导 agent 的任何本地操作；本地可以零开发环境，也可以
   本机/远程混合协作，目标机器由命令行显式选择（`rssh <命令>` = 远端；无前缀 = 本地）。
 - **远程机器**只需要 sshd，只承担命令本身的算力，不跑 ZCode/agent。
-- **0.x 时代的 MCP 工具面已全面退役归档**（git 历史）；1.0.0 起 = rssh CLI + skill 手册 + 自愈钩子。
+- **0.x 时代的 MCP 工具面已全面退役归档**（git 历史）；1.0.0 起 = rssh CLI + skill 手册（无钩子、无 MCP）。
 
 ## 工作原理
 
@@ -17,7 +17,6 @@ ZCode（本地）
  │     ├─ 配置自动解析：<workspace>/.zcode/remote-workspace.json → 上级目录 → ~/.zcode/
  │     ├─ ControlMaster 连接复用（Windows 原生 OpenSSH 自动探测关闭并降级）
  │     └─ cd 延续（成功 rc=0 才延续）/ 退出码透传 / stdin/stdout 二进制直通
- ├── SessionStart 钩子：rssh 安装自愈（指针/shim 失配时静默修复；幂等 fail-open）
  └── remote-ssh skill：用法手册按需加载（shell 手艺对照表、错误契约、防退化指引）
 ```
 
@@ -80,9 +79,8 @@ Bash 工具的 `run_in_background` 直跑 `rssh <长命令>`：宿主完成自�
 bin/rssh.mjs            入口：--set/--shot/--annotate 三元操作 + 透传 exec
 lib/                    领域库（配置解析/ssh 执行/sudo 通道/截图级联/标注/安装布局；零 npm 依赖）
 skills/remote-ssh/      用法手册（agent 按需读取）
-commands/               /remote-setup、/remote-status、/help
-hooks/                  SessionStart 安装自愈（唯一钩子）
-scripts/session-heal.mjs
+commands/               /remote-setup、/remote-status、/help（仅插件安装时可用）
+~/.zcode/skills/        手册用户级安装（setup 负责，插件卸载后仍被 agent 发现）
 ~/.zcode-rssh/          安装产物：bin/rssh shim、source.txt 指针、state/（cwd 延续、CM socket）
 ```
 

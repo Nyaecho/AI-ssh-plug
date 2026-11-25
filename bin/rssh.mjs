@@ -16,6 +16,7 @@ import {
   annotateOverlayScript, cdPrefix, chmodIfSecret, classifyAnnotateFailure, classifySudoVerifyResult, clamp,
   clearSudoAuthFailureCount, CM_FAILURE_RE, composeRsshExec, CONFIG_BASENAME, configCandidates,
   controlMasterArgs, controlMasterSocketPath, DEFAULT_TIMEOUT_MS, effectiveSudoPass, ensureRsshInstall,
+  ensureSkillInstall,
   FAST_CONNECT_TIMEOUT, isActive, isPng as isPngImage, isPromptSupported, loadCarriedCwdFor, maskedHostSummary,
   mergeHostFields, notConfiguredMessage, parseAnnotateAlive, parseAnnotateEnv, parseScreenshotFailure,
   parseSetArgs, pngDimensions as pngImageDimensions, promptConfigDialog, promptLocalPassword,
@@ -308,6 +309,7 @@ function writeWindowsUserPath() {
 
 function cmdSetup() {
   const out = ensureRsshInstall(PLUGIN_ROOT, { home: HOME });
+  const skillInstalled = ensureSkillInstall(PLUGIN_ROOT, { home: HOME });
   const winPath = writeWindowsUserPath();
   const touched = [
     out.shimWritten && `  shim    ~/${RSSH_DIRNAME}/bin/rssh（已写入/更新）`,
@@ -315,6 +317,7 @@ function cmdSetup() {
     out.bashrcWritten && `  PATH    ~/.bashrc（已追加，agent 的 Bash 下一条命令即生效）`,
     out.profileWritten && `  profile ~/.bash_profile（已补 source ~/.bashrc）`,
     winPath === "written" && `  系统    Windows 用户 PATH（已追加；对宿主重启后的新进程生效）`,
+    skillInstalled && `  手册    ~/.zcode/skills/remote-ssh/SKILL.md（用户级，插件卸载后仍被 agent 发现）`,
   ].filter(Boolean);
   process.stdout.write(
     (touched.length > 0 ? `rssh 安装完成：\n${touched.join("\n")}\n` : "rssh 已是最新安装（无变更）。\n") +
