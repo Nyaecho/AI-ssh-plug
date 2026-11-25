@@ -2,6 +2,11 @@
 
 > 面向贡献者/维护者的协作与编码规范。架构与数据流见 [ARCHITECTURE](./ARCHITECTURE.md)。
 
+
+> **归档注记（1.0.0）**：0.x 时代的 MCP 服务器面（20 工具 / stdio JSON-RPC / 任务与通知体系）已全面退役，
+> 本文相应章节保留作设计判例与历史参考；现役架构见 README 与 remote-ssh skill。
+> 现役面 = rssh CLI（bin/ + lib/rssh.mjs）+ skill 手册 + SessionStart 自愈钩子。
+
 ## 1. 环境与常用命令
 
 - 本地需要：Node.js ≥ 18（开发机建议 ≥ 20）、OpenSSH 客户端。**不需要 npm install**（零运行时依赖）。

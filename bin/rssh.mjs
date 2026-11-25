@@ -1,0 +1,372 @@
+#!/usr/bin/env node
+// rssh 入口：agent 用 Bash 工具直接调用的远程通道（0.18.0）。
+// 形态=「带工作区配置的 ssh」：除 --set 外，rssh 之后的所有内容原样传入连接目标——
+// 不设任何子命令动词（读文件=rssh cat、写=heredoc、互传=tar 管道，手册教 shell 手艺）。
+// 语义镜像宿主 Bash 工具：cd 延续（成功才延续）、env 不延续、stdout/stderr 原样（二进制直通）、
+// 退出码透传。领域逻辑在 lib/（与 MCP 通道同源）；本文件只做 --set 分发与回执打印。
+// 经 shim（日常路径，RSSH_VIA_SHIM=1 由 shim 模板注入）只认 --set 元操作；直接 node 调用
+// （安装引导路径，shim 存在前唯一入口）额外认 setup/uninstall/config/help——不占日常命名空间。
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  annotateAliveFailureMessage, annotateDuration, annotateEnvDiscoveryCommand, annotateLaunchCommand,
+  annotateOverlayScript, cdPrefix, chmodIfSecret, classifyAnnotateFailure, classifySudoVerifyResult, clamp,
+  clearSudoAuthFailureCount, CM_FAILURE_RE, composeRsshExec, CONFIG_BASENAME, configCandidates,
+  controlMasterArgs, controlMasterSocketPath, DEFAULT_TIMEOUT_MS, effectiveSudoPass, ensureRsshInstall,
+  FAST_CONNECT_TIMEOUT, isActive, isPng as isPngImage, isPromptSupported, loadCarriedCwdFor, maskedHostSummary,
+  mergeHostFields, notConfiguredMessage, parseAnnotateAlive, parseAnnotateEnv, parseScreenshotFailure,
+  parseSetArgs, pngDimensions as pngImageDimensions, promptConfigDialog, promptLocalPassword,
+  readRawStdin, readSudoPass, recordSudoAuthFailure, resolveConfig, requoteArgv, RSSH_DEFAULT_TIMEOUT_MS,
+  RSSH_DIRNAME, RSSH_TIMEOUT_ENV, sanitizeMarks, sanitizeShotName, saveCarriedCwdFor, saveConfig,
+  screenshotCascadeScript, shQuote, shotDefaultName, shotDirFor, SHOT_DEFAULT_MAX_WIDTH, SHOT_MAX_BYTES,
+  shouldPromptForSudo, sshErrorHint, sshRun, sshSupportsControlMaster, stripCwdMarker, sudoAuthFailureCount,
+  sudoRetryNote, sudoVerifyCommand, uninstallRssh,
+} from "../lib/common.mjs";
+
+// 脚本自身所在插件根（setup 写指针用；经 shim 调用时指针才是入口，两者必须一致）
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const HOME = os.homedir();
+
+const USAGE = `rssh — 带工作区配置的 ssh 通道（agent 用 Bash 直接调用；无前缀的命令 = 本地执行）
+
+用法：rssh --set host=<别名> [root=/远程/路径] [sudoPass=...] [sudoPrompt=true|false]
+                [profile=<档案名> host=... ] [removeProfile=<档案名>]
+      rssh --shot [短名] [--max-width=N] [--display=:0]
+                远程截图落 <workspace>/.zcode/shot/<短名>.png（缺省 HHmmss 时间名），Read 看图
+      rssh --annotate [marks.json路径] [--imgw=W] [--imgh=H] [--dur=ms]
+                物理屏幕标注（marks 缺省 .zcode/shot/marks.json，Write 覆盖式更新；坐标来自截图）
+      rssh <任意 shell 命令>     其余一切原样传入远程（镜像本地 Bash：cd 延续、退出码透传、
+                                stdin/stdout 二进制直通——tar/base64 管道与本地重定向可用）
+
+配置文件自动按 <workspace>/.zcode/remote-workspace.json → 上级目录 → ~/.zcode/ 链解析；
+profile 切换用环境变量 ZCODE_REMOTE_DEFAULT_PROFILE；超时 ZCODE_RSSH_TIMEOUT_MS（默认 110s）。
+安装类元操作走直接调用：node <插件路径>/bin/rssh.mjs setup|uninstall|config [clear]|help`;
+
+function die(message, code = 1) {
+  if (message) process.stderr.write(message.endsWith("\n") ? message : message + "\n");
+  process.exit(code);
+}
+
+// 元操作 flag 解析（仅 --shot/--annotate/--set 模式内使用）：--key=value / --key（布尔）；
+// 其余 token 按 order 进 rest。透传路径绝不使用本函数（保真第一）。
+function parseFlags(tokens) {
+  const flags = {};
+  const rest = [];
+  for (const t of tokens ?? []) {
+    const m = /^--([A-Za-z][\w-]*)(?:=(.*))?$/.exec(t);
+    if (m) flags[m[1]] = m[2] === undefined ? true : m[2];
+    else rest.push(t);
+  }
+  return { flags, rest };
+}
+
+function loadConfig() {
+  const { config } = resolveConfig(process.cwd());
+  if (!isActive(config)) die(notConfiguredMessage({ pluginRoot: PLUGIN_ROOT }), 3);
+  return config;
+}
+
+// CM 连接选项：探测本机 ssh 是否支持复用（node 的 spawn 与本探测同一 PATH 解析，结论一致）
+function cmArgsFor(config) {
+  try {
+    const v = spawnSync("ssh", ["-V"], { encoding: "utf8" });
+    if (!sshSupportsControlMaster(`${v?.stderr ?? ""}${v?.stdout ?? ""}`)) return null;
+    return controlMasterArgs(controlMasterSocketPath(HOME, config.host));
+  } catch {
+    return null;
+  }
+}
+
+// sshRun 失败时的统一文案（镜像 MCP fail() 形态 2/3：prefix + stderr + sshErrorHint）
+function infraFailureText(prefix, r) {
+  const hint = sshErrorHint(r.stderr);
+  const parts = [prefix];
+  const errText = (r.stderr ?? "").trim();
+  if (errText) parts.push(errText);
+  if (hint) parts.push(hint);
+  if (r.timedOut) parts.push("命令超时未结束（远程进程可能仍在跑）。长任务请用 Bash 的 run_in_background 直跑 rssh <命令>。");
+  return parts.join("\n");
+}
+
+// ---------- sudo 弹窗补齐（镜像 mcp-server 的单发验证流；CLI 进程单次生命周期：无并发共享、
+// 无跨调用缓存与失败计数记忆——每次 sudo 都重新验证，SKILL.md 已注明） ----------
+async function acquireSudoPassOrThrow(config) {
+  const countBefore = sudoAuthFailureCount(config.host);
+  const pass = await promptLocalPassword({
+    host: config.host,
+    note: countBefore > 0 ? sudoRetryNote(countBefore) : "",
+  });
+  if (!pass) {
+    throw new Error("sudo 密码弹窗已取消或超时，未获得密码，本次命令未执行。请重试并在弹窗中输入正确密码；若不便交互输入，可配置 sudoPass（rssh --set sudoPass=...）或改用 sudoers NOPASSWD");
+  }
+  const probe = await sshRun(config, sudoVerifyCommand(), {
+    input: `${pass}\n`,
+    timeoutMs: 5000,
+    connectTimeout: FAST_CONNECT_TIMEOUT,
+  });
+  const verdict = classifySudoVerifyResult(probe);
+  if (verdict === "verified") {
+    clearSudoAuthFailureCount(config.host);
+    return pass;
+  }
+  if (verdict === "unavailable") {
+    const detail = (probe.stderr ?? "").trim() || `exit ${probe.code}`;
+    throw new Error(`sudo 密码验证未完成（连接或环境问题，非密码错误）：${detail}`);
+  }
+  const count = recordSudoAuthFailure(config.host);
+  throw new Error(`sudo 密码错误（第 ${count} 次连续错误）。直接重新执行命令即会重新弹窗验证；连续多次错误可能触发服务器账户锁定（如 pam_faillock），请核对密码后再试，或配置 sudoPass / sudoers NOPASSWD`);
+}
+
+// ---------- exec（默认路径：--set 之外的一切原样透传） ----------
+async function cmdExec(tokens) {
+  const command = requoteArgv(tokens);
+  if (command === "") die("rssh: 缺少命令（用法：rssh <任意 shell 命令>；配置用 rssh --set key=value）", 2);
+  const config = loadConfig();
+  let sudoPass = effectiveSudoPass(config);
+  if (!sudoPass && shouldPromptForSudo({ config, command, supported: isPromptSupported() })) {
+    // 无可用密码且命令含独立 sudo：sudo -n true 预检（免密可用/网络失败都不弹窗），确需密码再弹窗验证
+    const check = await sshRun(config, `${cdPrefix(config)}command sudo -n true 2>/dev/null`, {
+      timeoutMs: 10000,
+      connectTimeout: FAST_CONNECT_TIMEOUT,
+    });
+    if (!check.failed && check.code !== 0) sudoPass = await acquireSudoPassOrThrow(config);
+  }
+  const ws = process.cwd();
+  const lastCwd = loadCarriedCwdFor(ws, { home: HOME });
+  const timeoutRaw = Number(process.env[RSSH_TIMEOUT_ENV] ?? RSSH_DEFAULT_TIMEOUT_MS);
+  const timeoutMs = clamp(Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : RSSH_DEFAULT_TIMEOUT_MS, 1000, 600000);
+  // stdin 二进制直通（TTY = 空内容，绝不等待交互输入）；sudo 密码行由 composeRsshExec 前置
+  const stdinBuf = process.stdin.isTTY ? Buffer.alloc(0) : await readRawStdin();
+  const composed = composeRsshExec(config, { command, stdin: stdinBuf, lastCwd, sudoPass });
+  const extra = cmArgsFor(config);
+  // stdout 走 raw 通道（stdoutBuf 原始字节回写）：文本无损、二进制安全——
+  // `rssh "tar cf - dir" | tar xf -` 与 `rssh "cat f.png" > local.png` 天然可用
+  let r = await sshRun(config, composed.command, { input: composed.input, timeoutMs, extraArgs: extra, raw: true });
+  // CM 通道自身故障 → 降级一次无 CM 重试（探测结论与真实路径可能有出入，以实测为准）
+  if (r.failed && extra && CM_FAILURE_RE.test(r.stderr ?? "")) {
+    r = await sshRun(config, composed.command, { input: composed.input, timeoutMs, extraArgs: null, raw: true });
+  }
+  if (r.failed) {
+    if (r.stdoutBuf?.length) process.stdout.write(r.stdoutBuf);
+    die(infraFailureText("ssh 执行失败：", r), 255);
+  }
+  const { text: stderrClean, cwd } = stripCwdMarker(r.stderr);
+  if (cwd) saveCarriedCwdFor(ws, cwd, { home: HOME });
+  if (r.stdoutBuf?.length) process.stdout.write(r.stdoutBuf);
+  if (stderrClean.trim()) process.stderr.write(stderrClean);
+  process.exit(r.code);
+}
+
+// ---------- --shot：远程截图 → 工作区 .zcode/shot/ 落盘 → agent 用 Read 看图 ----------
+// 名字短而有含义（agent 指定），缺省 HHmmss；同目录同名为覆盖语义（scratch 性质，可随手清理）。
+async function cmdShot(tokens) {
+  const { flags, rest } = parseFlags(tokens);
+  const config = loadConfig();
+  let name;
+  try {
+    name = sanitizeShotName(rest[0]);
+  } catch (err) {
+    die(err.message, 2);
+  }
+  const outPath = path.join(shotDirFor(process.cwd()), name || shotDefaultName());
+  const maxWidth = clamp(Number(flags["max-width"] ?? SHOT_DEFAULT_MAX_WIDTH) || 0, 0, 4096);
+  const r = await sshRun(config, screenshotCascadeScript({ display: typeof flags.display === "string" ? flags.display : undefined, maxWidth }), {
+    raw: true,
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+  });
+  if (r.failed || r.code !== 0) die(parseScreenshotFailure(r.stderr, r.code), 1);
+  if (r.truncated || r.stdoutBuf.length > SHOT_MAX_BYTES) {
+    die(`截图原始字节超过 ${Math.round(SHOT_MAX_BYTES / 1024 / 1024)}MB 上限。请加 --max-width=N 降采样（需远程有 ImageMagick）`, 1);
+  }
+  if (!isPngImage(r.stdoutBuf)) die("远端返回的字节流不是 PNG 图像（可能被会话横幅/告警污染）。请重试；若持续出现，用 rssh exec 检查远端截图工具行为", 1);
+  mkdirSync(path.dirname(outPath), { recursive: true });
+  writeFileSync(outPath, r.stdoutBuf);
+  const dims = pngImageDimensions(r.stdoutBuf);
+  process.stdout.write(
+    `已保存截图 ${outPath}（PNG ${dims ? `${dims.width}x${dims.height}` : "未知尺寸"}，${r.stdoutBuf.length} 字节）。` +
+    `用 Read 工具读取该路径查看屏幕${dims ? `；annotate 坐标以它为基准（--imgw=${dims.width} --imgh=${dims.height}）` : ""}\n`,
+  );
+}
+
+// ---------- --annotate：物理屏幕标注（marks.json 固定名同目录，Write 覆盖式更新） ----------
+async function cmdAnnotate(tokens) {
+  const { flags, rest } = parseFlags(tokens);
+  const config = loadConfig();
+  const marksFile = rest[0] ? path.resolve(rest[0]) : path.join(shotDirFor(process.cwd()), "marks.json");
+  let rawMarks;
+  try {
+    rawMarks = JSON.parse(readFileSync(marksFile, "utf8"));
+  } catch (err) {
+    die(`marks 文件不可读或非合法 JSON：${marksFile}（${err.message}）。先用本地 Write 把标记数组 [{x,y,w,h,label?}...] 写到 .zcode/shot/marks.json（坐标来自最近的 --shot 截图）再调用`, 2);
+  }
+  const marks = sanitizeMarks(rawMarks);
+  const { ms: durationMs, note: durationNote } = annotateDuration(flags.dur !== undefined ? Number(flags.dur) : undefined);
+  const imgW = Math.max(0, Math.round(Number(flags.imgw) || 0));
+  const imgH = Math.max(0, Math.round(Number(flags.imgh) || 0));
+  // a. 同步预检（env 发现 + 依赖探测）；b. setsid 后台启动 + 内联存活确认；c. SHOWN 门槛
+  const pre = await sshRun(config, annotateEnvDiscoveryCommand(), { timeoutMs: 15000, connectTimeout: FAST_CONNECT_TIMEOUT });
+  if (pre.failed || pre.code === 255) die(`远程标注预检失败：${(pre.stderr ?? "").trim() || `exit ${pre.code}`}`, 1);
+  if (pre.code !== 0) die(classifyAnnotateFailure(pre.stderr, pre.code), 1);
+  const env = parseAnnotateEnv(pre.stdout);
+  const script = annotateOverlayScript({ marks, durationMs, imgWidth: imgW, imgHeight: imgH });
+  const r = await sshRun(config, annotateLaunchCommand({ script, display: env.display, xauthority: env.xauthority }), {
+    timeoutMs: 10000,
+    connectTimeout: FAST_CONNECT_TIMEOUT,
+  });
+  if (r.failed || r.code !== 0) die(`远程标注启动失败：${(r.stderr ?? "").trim() || `exit ${r.code}`}`, 1);
+  const alive = parseAnnotateAlive(r.stdout);
+  if (!alive.shown || alive.traceback) die(annotateAliveFailureMessage(alive), 1);
+  const sx = imgW > 0 && env.screenW > 0 ? env.screenW / imgW : null;
+  const sy = imgH > 0 && env.screenH > 0 ? env.screenH / imgH : null;
+  const hasScale = sx !== null && sy !== null;
+  process.stdout.write(
+    `已向 ${config.host} 的物理屏幕投送 ${marks.length} 个标注（红框+编号圆片；已确认窗口显示：SHOWN 事件在场）` +
+    (hasScale ? `，坐标已按截图 ${imgW}x${imgH} → 屏幕 ${env.screenW}x${env.screenH} 换算` : "，坐标按物理像素解释") +
+    `，${Math.round(durationMs / 1000)} 秒后自动消退${durationNote ? `（${durationNote}）` : ""}\n`,
+  );
+}
+
+// ---------- --set：写工作区配置（自动读取现有配置做字段级合并） ----------
+// 三个分支镜像 mcp-server 的 set_config（删除档案 / 增改档案 / 顶层默认主机），Phase 2 MCP
+// 退役后此处为唯一入口。sudoPrompt 文本形态在此收敛为布尔（mergeHostFields 只收 boolean）。
+function cmdSet(tokens) {
+  let params;
+  try {
+    params = parseSetArgs(tokens);
+  } catch (err) {
+    die(err.message, 2);
+  }
+  if (params.sudoPrompt !== undefined) {
+    if (params.sudoPrompt !== "true" && params.sudoPrompt !== "false") {
+      die(`sudoPrompt 仅接受 true/false，收到「${params.sudoPrompt}」`, 2);
+    }
+    params.sudoPrompt = params.sudoPrompt === "true";
+  }
+  const resolved = resolveConfig(process.cwd());
+  const old = resolved.config && isActive(resolved.config) ? resolved.config : {};
+  const target = path.resolve(resolved.path || configCandidates(process.cwd())[0]);
+
+  if (typeof params.removeProfile === "string" && params.removeProfile !== "") {
+    if (!isActive(old)) die("尚无有效配置，无法删除档案", 1);
+    if (!old.hosts?.[params.removeProfile]) {
+      die(`配置中没有主机档案 ${params.removeProfile}（现有：${Object.keys(old.hosts ?? {}).join("、") || "无"}）`, 1);
+    }
+    const next = { ...old, hosts: { ...old.hosts } };
+    delete next.hosts[params.removeProfile];
+    if (Object.keys(next.hosts).length === 0) delete next.hosts;
+    saveConfig(target, next);
+    process.stdout.write(`已删除主机档案 ${params.removeProfile}。剩余档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}\n`);
+    return;
+  }
+  if (typeof params.profile === "string" && params.profile !== "") {
+    const name = params.profile.trim();
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) die("档案名仅限字母/数字/_/-（≤32 字符）", 2);
+    if (!isActive(old)) die("请先用 --set 配置默认主机（rssh --set host=<别名>），再添加多主机档案", 1);
+    const entry = mergeHostFields(params, old.hosts?.[name] ?? {});
+    const next = { ...old, hosts: { ...(old.hosts ?? {}), [name]: entry } };
+    saveConfig(target, next);
+    chmodIfSecret(target, next);
+    process.stdout.write(
+      `已保存主机档案 ${name} 到 ${target}：\n${JSON.stringify(maskedHostSummary(entry), null, 2)}\n` +
+      `切换：环境变量 ZCODE_REMOTE_DEFAULT_PROFILE=${name}（影响本会话后续所有 rssh 调用）。\n`,
+    );
+    return;
+  }
+  const next = mergeHostFields(params, old);
+  if (old.hosts) next.hosts = old.hosts;
+  saveConfig(target, next);
+  chmodIfSecret(target, next);
+  process.stdout.write(
+    `已保存配置到 ${target}：\n${JSON.stringify(maskedHostSummary(next), null, 2)}\n` +
+    `主机档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}\n` +
+    `验证：rssh echo ok。配置 sudoPass 后 sudo 与 root-only 读写自动提权（密码仅经 stdin）。\n`,
+  );
+}
+
+// ---------- 安装类元操作（直接 node 调用才可达；经 shim 严格透传，不占日常命名空间） ----------
+// Windows 用户级 PATH（系统环境变量）：reg query/add 保 REG_EXPAND_SZ 类型（setx 会在
+// >1024 字符时静默截断，禁用）。当前宿主进程不会立即看到（PATH 在宿主启动时捕获）——
+// agent 通道靠 ~/.bashrc（立即可见），此处为其他终端与宿主重启后的持久保障。best-effort。
+function writeWindowsUserPath() {
+  if (process.platform !== "win32") return "skipped";
+  try {
+    const q = spawnSync("reg", ["query", "HKCU\\Environment", "/v", "Path"], { encoding: "utf8" });
+    const m = /^\s*Path\s+REG_(?:EXPAND_)?SZ\s+(.*)$/m.exec(q.stdout ?? "");
+    const cur = m ? m[1] : "";
+    if (cur.includes(RSSH_DIRNAME)) return "already";
+    const newValue = (cur.trim().replace(/;+$/, "") + (cur.trim() ? ";" : "") + `%USERPROFILE%\\${RSSH_DIRNAME}\\bin`);
+    const type = /REG_EXPAND_SZ/.test(q.stdout ?? "") ? "REG_EXPAND_SZ" : "REG_SZ";
+    const add = spawnSync("reg", ["add", "HKCU\\Environment", "/v", "Path", "/t", type, "/d", newValue, "/f"], { encoding: "utf8" });
+    return add.status === 0 ? "written" : "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+function cmdSetup() {
+  const out = ensureRsshInstall(PLUGIN_ROOT, { home: HOME });
+  const winPath = writeWindowsUserPath();
+  const touched = [
+    out.shimWritten && `  shim    ~/${RSSH_DIRNAME}/bin/rssh（已写入/更新）`,
+    out.pointerWritten && `  指针    ~/${RSSH_DIRNAME}/source.txt → ${PLUGIN_ROOT}`,
+    out.bashrcWritten && `  PATH    ~/.bashrc（已追加，agent 的 Bash 下一条命令即生效）`,
+    out.profileWritten && `  profile ~/.bash_profile（已补 source ~/.bashrc）`,
+    winPath === "written" && `  系统    Windows 用户 PATH（已追加；对宿主重启后的新进程生效）`,
+  ].filter(Boolean);
+  process.stdout.write(
+    (touched.length > 0 ? `rssh 安装完成：\n${touched.join("\n")}\n` : "rssh 已是最新安装（无变更）。\n") +
+    "验证：Bash 里执行 rssh echo ok。卸载：node bin/rssh.mjs uninstall\n",
+  );
+}
+
+function cmdUninstall() {
+  uninstallRssh({ home: HOME });
+  process.stdout.write(`已卸载 rssh（删除 ~/${RSSH_DIRNAME} 与 ~/.bashrc 中的 PATH 行）。远程配置文件不受影响。\n`);
+}
+
+async function cmdConfig(tokens) {
+  if ((tokens ?? [])[0] === "clear") {
+    const resolved = resolveConfig(process.cwd());
+    if (!resolved.path) return void process.stdout.write("当前没有配置文件，无需清空。\n");
+    unlinkSync(resolved.path);
+    return void process.stdout.write(`已删除配置文件 ${resolved.path}，回到未配置状态。\n`);
+  }
+  const resolved = resolveConfig(process.cwd());
+  const answers = await promptConfigDialog({ host: resolved.config?.host ?? "", root: resolved.config?.root ?? "" });
+  if (!answers || !answers.host) die("配置弹窗已取消或超时，未保存任何配置。需要时再次运行 config，或用 rssh --set 编程式配置", 1);
+  const old = resolved.config ?? {};
+  const entry = { host: answers.host };
+  if (answers.root) entry.root = answers.root;
+  if (old.host === answers.host && old.sudoPass) entry.sudoPass = old.sudoPass;
+  if (old.host === answers.host && old.sudoPrompt !== undefined) entry.sudoPrompt = old.sudoPrompt;
+  const next = old.hosts ? { ...entry, hosts: old.hosts } : entry;
+  const target = path.resolve(resolved.path || path.join(process.cwd(), ".zcode", CONFIG_BASENAME));
+  saveConfig(target, next);
+  chmodIfSecret(target, next);
+  process.stdout.write(`已保存配置到 ${target}：\n${JSON.stringify(maskedHostSummary(entry), null, 2)}\n验证：rssh echo ok\n`);
+}
+
+// ---------- 路由 ----------
+// 经 shim（RSSH_VIA_SHIM=1）：严格透传，唯一元操作 = --set。
+// 直接 node 调用：额外允许 setup/uninstall/config/help（安装引导路径）。
+const NODE_META = {
+  help: () => process.stdout.write(USAGE + "\n"),
+  setup: () => cmdSetup(),
+  uninstall: () => cmdUninstall(),
+  config: (t) => cmdConfig(t),
+};
+
+const argv = process.argv.slice(2);
+try {
+  if (argv[0] === "--set") await cmdSet(argv.slice(1));
+  else if (argv[0] === "--shot") await cmdShot(argv.slice(1));
+  else if (argv[0] === "--annotate") await cmdAnnotate(argv.slice(1));
+  else if (process.env.RSSH_VIA_SHIM !== "1" && NODE_META[argv[0]]) await NODE_META[argv[0]](argv.slice(1));
+  else if (argv[0] === undefined && process.env.RSSH_VIA_SHIM !== "1") await NODE_META.help();
+  else await cmdExec(argv);
+} catch (err) {
+  die(err?.message ?? String(err), 1);
+}

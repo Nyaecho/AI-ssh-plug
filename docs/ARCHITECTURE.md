@@ -2,6 +2,11 @@
 
 > 面向维护者。用户向的使用文档见 [README](../README.md)，协作规范见 [DEVELOPMENT](./DEVELOPMENT.md)。
 
+
+> **归档注记（1.0.0）**：0.x 时代的 MCP 服务器面（20 工具 / stdio JSON-RPC / 任务与通知体系）已全面退役，
+> 本文相应章节保留作设计判例与历史参考；现役架构见 README 与 remote-ssh skill。
+> 现役面 = rssh CLI（bin/ + lib/rssh.mjs）+ skill 手册 + SessionStart 自愈钩子。
+
 ## 1. 系统总览
 
 ```

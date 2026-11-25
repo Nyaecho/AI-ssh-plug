@@ -1,11 +1,11 @@
 {
   "name": "remote-ssh",
-  "version": "0.17.0",
-  "description": "agent 的 SSH 通道工具：传入 bash 命令即可在远程执行，附带远程文件读写/编辑/搜索、本机⇄远程互传、后台任务与完成唤醒、远程屏幕截图直传、屏幕标注指认、sudo 弹窗提权、多主机档案。不拦截不引导任何本地操作，会话按需调用；未配置时自动弹出可视化配置窗口。",
+  "version": "1.0.0",
+  "description": "agent 的 SSH 通道 CLI（rssh）：Bash 直接调用，除 --set/--shot/--annotate 外一切原样传入远程；配置/截图标注/安装自愈一体化，用法手册以 remote-ssh skill 按需加载。不拦截不引导任何本地操作。",
   "author": {
     "name": "Local developer"
   },
   "commands": "./commands",
   "hooks": "./hooks/hooks.json",
-  "mcpServers": "./.mcp.json"
+  "skills": "./skills"
 }

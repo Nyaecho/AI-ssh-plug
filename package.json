@@ -1,6 +1,6 @@
 {
   "name": "zcode-plugin-remote-ssh",
-  "version": "0.17.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "ZCode 插件：通过 SSH 把命令执行与文件操作全部转发到远程主机（开发工程化配置；运行时零 npm 依赖）",
@@ -9,6 +9,6 @@
   },
   "scripts": {
     "check": "node tools/check.mjs",
-    "test": "node --test test/unit.test.mjs test/integration.test.mjs"
+    "test": "node --test test/unit.test.mjs test/rssh.test.mjs"
   }
 }

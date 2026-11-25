@@ -1,9 +1,17 @@
 ---
-description: 介绍 remote-ssh 远程 SSH 通道工具插件的用法
+description: 介绍 remote-ssh 远程 SSH 通道插件（rssh CLI）的用法
 ---
 
-阅读 remote-ssh 插件的 README（若不可得则凭 status 工具输出），向用户简要说明：
-1. 这个插件的作用：一条替 agent 维护的 SSH 通道——传入 bash 命令即可在远程执行，附带远程文件读写/编辑/搜索、本机⇄远程互传、后台任务与完成唤醒、sudo 弹窗提权、多主机档案；插件不拦截不引导任何本地操作，会话按用户意图自由调用；
-2. 如何配置：调用远程工具时未配置会自动弹出配置窗口（host 必填、root 选填）；agent 可用 configure 工具（action:"setup"）主动发起配置、（action:"clear"）清空配置；编程式配置用 set_config，配置文件在 `<workspace>/.zcode/remote-workspace.json`；
-3. 可用工具（20 个）：exec / read / write / edit / glob / grep / list / upload / download / screenshot（远程屏幕截图直传）/ annotate（远程屏幕标注：在用户正看的物理屏幕上画红框+编号指认，配合 screenshot 的识图坐标使用）/ task_start / task_result / task_logs / task_list / task_stop / status / set_config / configure / clear_sudo_cache；
-4. 提权：配置 sudoPass 或未配置时命令带 sudo 自动弹窗要密码（仅 Windows），也可用 sudoers NOPASSWD。
+阅读 remote-ssh 插件的 README 与 remote-ssh skill，向用户简要说明：
+1. 插件形态：一个 Bash 直接调用的 CLI（rssh）+ 一份按需加载的用法手册（skill）+ 一个
+   SessionStart 自愈钩子。**除 --set/--shot/--annotate 外，rssh 之后的一切原样传入远程**——
+   没有子命令动词，读文件是 `rssh cat`、写文件是 heredoc、目录互传是 tar 管道（二进制直通）；
+2. 配置：`rssh --set host=<别名> [root=/远程/路径]`（写 <workspace>/.zcode/remote-workspace.json，
+   字段级合并；多主机用 profile=；切换用环境变量 ZCODE_REMOTE_DEFAULT_PROFILE）；
+   未配置时报错会给"要主机 → --set → 重跑原命令"的闭环指引，不会中断任务链路；
+3. 截图/标注：`rssh --shot <短名>` 落 <workspace>/.zcode/shot/ 后用 Read 看图；
+   `rssh --annotate` 按 marks.json 在用户物理屏幕画标注（教学指认场景）；
+4. 提权：配置 sudoPass（--set）后 sudo 自动提权（密码仅经 stdin）；未配置时 Windows 本机
+   会弹窗要密码（每次验证）；也可用 sudoers NOPASSWD；
+5. 安装/卸载：`node "<插件路径>/bin/rssh.mjs" setup|uninstall`（幂等，写 ~/.bashrc、
+   Windows 用户 PATH 与 ~/.zcode-rssh/；SessionStart 钩子自动自愈指针）。
