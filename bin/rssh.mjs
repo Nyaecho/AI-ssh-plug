@@ -152,20 +152,21 @@ async function cmdExec(tokens) {
   // CM 故障检测（0.18 真机教训：MSYS2 ssh 会"带病成功"——mux reset 后自动 disabling
   // multiplexing 直连，exit 0 但 stderr 带噪音且 socket 残留）。所以无论成败，stderr 命中
   // CM 故障族即写 off 缓存（此后本机对该主机直连，不再吃噪音）；仅在失败时才需要降级重试。
-  let r = await sshRun(config, composed.command, { input: composed.input, timeoutMs, extraArgs: extra, raw: true });
+  // 流式模式（stdout 原始字节实时直通——二进制安全 + 宿主后台缓冲随到随收=长任务直播；
+  // stderr 行缓冲直通，cwd 标记行剥离并在此保存延续状态）
+  let r = await sshRun(config, composed.command, {
+    input: composed.input, timeoutMs, extraArgs: extra, stream: true,
+    onCwd: (cwd) => saveCarriedCwdFor(ws, cwd, { home: HOME }),
+  });
   const cmBroken = Boolean(extra) && CM_FAILURE_RE.test(r.stderr ?? "");
   if (cmBroken) writeCmOff(HOME, config.host);
   if (cmBroken && r.failed) {
-    r = await sshRun(config, composed.command, { input: composed.input, timeoutMs, extraArgs: null, raw: true });
+    r = await sshRun(config, composed.command, { input: composed.input, timeoutMs, extraArgs: null, stream: true });
   }
   if (r.failed) {
-    if (r.stdoutBuf?.length) process.stdout.write(r.stdoutBuf);
+    // 流式模式下部分 stdout 已实时外吐，这里只补失败文案与 hint
     die(infraFailureText("ssh 执行失败：", r), 255);
   }
-  const { text: stderrClean, cwd } = stripCwdMarker(r.stderr);
-  if (cwd) saveCarriedCwdFor(ws, cwd, { home: HOME });
-  if (r.stdoutBuf?.length) process.stdout.write(r.stdoutBuf);
-  if (stderrClean.trim()) process.stderr.write(stderrClean);
   process.exit(r.code);
 }
 
