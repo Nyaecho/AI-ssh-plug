@@ -20,11 +20,11 @@ import {
   FAST_CONNECT_TIMEOUT, isActive, isPng as isPngImage, isPromptSupported, loadCarriedCwdFor, maskedHostSummary,
   mergeHostFields, notConfiguredMessage, parseAnnotateAlive, parseAnnotateEnv, parseScreenshotFailure,
   parseSetArgs, pngDimensions as pngImageDimensions, promptConfigDialog, promptLocalPassword,
-  readRawStdin, readSudoPass, recordSudoAuthFailure, resolveConfig, requoteArgv, RSSH_DEFAULT_TIMEOUT_MS,
+  readCmOff, readRawStdin, readSudoPass, recordSudoAuthFailure, resolveConfig, requoteArgv, RSSH_DEFAULT_TIMEOUT_MS,
   RSSH_DIRNAME, RSSH_TIMEOUT_ENV, sanitizeMarks, sanitizeShotName, saveCarriedCwdFor, saveConfig,
   screenshotCascadeScript, shQuote, shotDefaultName, shotDirFor, SHOT_DEFAULT_MAX_WIDTH, SHOT_MAX_BYTES,
   shouldPromptForSudo, sshErrorHint, sshRun, sshSupportsControlMaster, stripCwdMarker, sudoAuthFailureCount,
-  sudoRetryNote, sudoVerifyCommand, uninstallRssh,
+  sudoRetryNote, sudoVerifyCommand, uninstallRssh, writeCmOff,
 } from "../lib/common.mjs";
 
 // 脚本自身所在插件根（setup 写指针用；经 shim 调用时指针才是入口，两者必须一致）
@@ -70,12 +70,16 @@ function loadConfig() {
   return config;
 }
 
-// CM 连接选项：探测本机 ssh 是否支持复用（node 的 spawn 与本探测同一 PATH 解析，结论一致）
+// CM 连接选项：版本串快判 + off 缓存短路（MSYS2 ssh 版本串伪装"支持"但 AF_UNIX 仿真即坏，
+// 功能探测靠 exec 的降级重试完成并写缓存——此后本机对该主机零浪费直连）。
 function cmArgsFor(config) {
+  if (readCmOff(HOME, config.host)) return null;
   try {
     const v = spawnSync("ssh", ["-V"], { encoding: "utf8" });
     if (!sshSupportsControlMaster(`${v?.stderr ?? ""}${v?.stdout ?? ""}`)) return null;
-    return controlMasterArgs(controlMasterSocketPath(HOME, config.host));
+    const sock = controlMasterSocketPath(HOME, config.host);
+    mkdirSync(path.dirname(sock), { recursive: true });
+    return controlMasterArgs(sock);
   } catch {
     return null;
   }
@@ -145,9 +149,13 @@ async function cmdExec(tokens) {
   const extra = cmArgsFor(config);
   // stdout 走 raw 通道（stdoutBuf 原始字节回写）：文本无损、二进制安全——
   // `rssh "tar cf - dir" | tar xf -` 与 `rssh "cat f.png" > local.png` 天然可用
+  // CM 故障检测（0.18 真机教训：MSYS2 ssh 会"带病成功"——mux reset 后自动 disabling
+  // multiplexing 直连，exit 0 但 stderr 带噪音且 socket 残留）。所以无论成败，stderr 命中
+  // CM 故障族即写 off 缓存（此后本机对该主机直连，不再吃噪音）；仅在失败时才需要降级重试。
   let r = await sshRun(config, composed.command, { input: composed.input, timeoutMs, extraArgs: extra, raw: true });
-  // CM 通道自身故障 → 降级一次无 CM 重试（探测结论与真实路径可能有出入，以实测为准）
-  if (r.failed && extra && CM_FAILURE_RE.test(r.stderr ?? "")) {
+  const cmBroken = Boolean(extra) && CM_FAILURE_RE.test(r.stderr ?? "");
+  if (cmBroken) writeCmOff(HOME, config.host);
+  if (cmBroken && r.failed) {
     r = await sshRun(config, composed.command, { input: composed.input, timeoutMs, extraArgs: null, raw: true });
   }
   if (r.failed) {
@@ -318,6 +326,7 @@ function cmdSetup() {
     out.profileWritten && `  profile ~/.bash_profile（已补 source ~/.bashrc）`,
     winPath === "written" && `  系统    Windows 用户 PATH（已追加；对宿主重启后的新进程生效）`,
     skillInstalled && `  手册    ~/.zcode/skills/remote-ssh/SKILL.md（用户级，插件卸载后仍被 agent 发现）`,
+    out.homeBinWritten && `  家 bin  ${out.homeBinPath}（副本；该目录已在宿主 PATH，立即生效）`,
   ].filter(Boolean);
   process.stdout.write(
     (touched.length > 0 ? `rssh 安装完成：\n${touched.join("\n")}\n` : "rssh 已是最新安装（无变更）。\n") +

@@ -138,11 +138,11 @@ test("ensureRsshInstall：首装写 shim/指针/bashrc/profile；重跑幂等零
 
   // 幂等：同插件根重跑无写入
   const r2 = lib.ensureRsshInstall(pluginA, { home });
-  assert.deepEqual(r2, { shimWritten: false, pointerWritten: false, bashrcWritten: false, profileWritten: false });
+  assert.deepEqual(r2, { shimWritten: false, pointerWritten: false, bashrcWritten: false, profileWritten: false, homeBinWritten: false, homeBinPath: "" });
 
   // 插件挪位/更新：指针刷新，其余不动
   const r3 = lib.ensureRsshInstall(pluginB, { home });
-  assert.deepEqual(r3, { shimWritten: false, pointerWritten: true, bashrcWritten: false, profileWritten: false });
+  assert.deepEqual(r3, { shimWritten: false, pointerWritten: true, bashrcWritten: false, profileWritten: false, homeBinWritten: false, homeBinPath: "" });
   assert.equal(readFileSync(path.join(home, lib.RSSH_DIRNAME, "source.txt"), "utf8").trim(), pluginB);
 
   rmSync(home, { recursive: true, force: true });
@@ -256,5 +256,21 @@ test("ensureSkillInstall：首装/幂等/内容更新/源缺失静默", () => {
   assert.equal(readFileSync(dest, "utf8"), "# 手册 v2\n");
   // 源缺失静默
   assert.equal(lib.ensureSkillInstall(path.join(home, "no-such"), { home }), false);
+  rmSync(home, { recursive: true, force: true });
+});
+
+// ---------- CM off 缓存 ----------
+test('cmOffFlagPath/readCmOff/writeCmOff：写后读 true、互不串扰、写时清 socket', () => {
+  const home = tmpHome();
+  assert.equal(lib.readCmOff(home, 'neko'), false);
+  lib.writeCmOff(home, 'neko');
+  assert.equal(lib.readCmOff(home, 'neko'), true);
+  assert.equal(lib.readCmOff(home, 'other'), false);
+  // writeCmOff 顺带清 socket 残留
+  const sock = lib.controlMasterSocketPath(home, 'neko');
+  mkdirSync(path.dirname(sock), { recursive: true });
+  writeFileSync(sock, 'stale', 'utf8');
+  lib.writeCmOff(home, 'neko');
+  assert.equal(existsSync(sock), false);
   rmSync(home, { recursive: true, force: true });
 });
