@@ -85,16 +85,6 @@ function cmArgsFor(config) {
   }
 }
 
-// sshRun 失败时的统一文案（镜像 MCP fail() 形态 2/3：prefix + stderr + sshErrorHint）
-function infraFailureText(prefix, r) {
-  const hint = sshErrorHint(r.stderr);
-  const parts = [prefix];
-  const errText = (r.stderr ?? "").trim();
-  if (errText) parts.push(errText);
-  if (hint) parts.push(hint);
-  if (r.timedOut) parts.push("命令超时未结束（远程进程可能仍在跑）。长任务请用 Bash 的 run_in_background 直跑 rssh <命令>。");
-  return parts.join("\n");
-}
 
 // ---------- sudo 弹窗补齐（镜像 mcp-server 的单发验证流；CLI 进程单次生命周期：无并发共享、
 // 无跨调用缓存与失败计数记忆——每次 sudo 都重新验证，SKILL.md 已注明） ----------
@@ -160,12 +150,17 @@ async function cmdExec(tokens) {
   });
   const cmBroken = Boolean(extra) && CM_FAILURE_RE.test(r.stderr ?? "");
   if (cmBroken) writeCmOff(HOME, config.host);
-  if (cmBroken && r.failed) {
+  // 主机不可达类（timed out/refused/no route）：CM 降级救不了——不写 off（主机恢复后 CM
+  // 或许可用），也不浪费一次注定失败的重试
+  const hostUnreachable = /connect to host .*: (connection timed out|connection refused|no route to host)/i.test(r.stderr ?? "");
+  if (cmBroken && r.failed && !hostUnreachable) {
     r = await sshRun(config, composed.command, { input: composed.input, timeoutMs, extraArgs: null, stream: true });
   }
   if (r.failed) {
-    // 流式模式下部分 stdout 已实时外吐，这里只补失败文案与 hint
-    die(infraFailureText("ssh 执行失败：", r), 255);
+    // 流式模式下 stderr 已实时外吐（含 ssh 自己的分级尝试过程），失败文案只补 hint 与
+    // 超时注记，不再重复拼接 stderr 原文
+    const hint = sshErrorHint(r.stderr);
+    die(`ssh 执行失败：${hint ? "\n" + hint : ""}${r.timedOut ? "\n命令超时未结束（远程进程可能仍在跑）。长任务请用 Bash 的 run_in_background 直跑 rssh <命令>。" : ""}`, 255);
   }
   process.exit(r.code);
 }
