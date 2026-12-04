@@ -20,7 +20,7 @@ import {
   isPng as isPngImage, isPromptSupported, loadCarriedCwdFor, maskedHostSummary, mergeHostFields,
   notConfiguredMessage, parseAnnotateAlive, parseAnnotateEnv, parseScreenshotFailure, parseSetArgs,
   pngDimensions as pngImageDimensions, promptConfigDialog, promptLocalPassword, readCmOff, readRawStdin,
-  readSudoPass, recordSudoAuthFailure, remoteJoin, resolveConfig, resolveProfileConfig, resolveRemotePath,
+  readSudoPass, recordSudoAuthFailure, resolveConfig, resolveSudoPassAsync, resolveRemotePath,
   requoteArgv, RSSH_DIRNAME, RSSH_TIMEOUT_ENV, sanitizeMarks, sanitizeShotName, saveCarriedCwdFor,
   saveConfig, saveSudoPassForInvoking, screenshotCascadeScript, shQuote, shotDefaultName, shotDirFor,
   SHOT_DEFAULT_MAX_WIDTH, SHOT_MAX_BYTES, STDIN_TRANSPORT_THRESHOLD, shouldPromptForSudo, splitCksum,
