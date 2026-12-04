@@ -288,6 +288,12 @@ test("sshErrorHint：四类提示逐一触发（含对抗样本），文案含�
   const denied = lib.sshErrorHint("cat: /etc/shadow: Permission denied");
   assert.ok(denied.includes("用 sudo 提权"));
   assert.ok(denied.includes("属主"));
+  // 5) 密码登录主机（BatchMode 禁交互密码，publickey,password 形态）→ 指引布公钥/IdentityFile；
+  //    终判序：精确形态先于宽泛 Permission denied 命中（1.0.0 真机：被"sudo 提权"误导方向）
+  const pubkey = lib.sshErrorHint("ssh: Permission denied (publickey,password).");
+  assert.ok(pubkey.includes("布公钥"));
+  assert.ok(pubkey.includes("BatchMode"));
+  assert.ok(lib.sshErrorHint("Permission denied (publickey,password,keyboard-interactive).").includes("布公钥"));
   // 大小写不敏感（正则 i 标志），且长 stderr 多行文本中可命中
   assert.ok(lib.sshErrorHint("PERMISSION DENIED (publickey).").includes("sudo 提权"));
   assert.ok(lib.sshErrorHint("ssh: connect to host x\nHost key verification failed.\n").includes("ssh-keygen -R"));
