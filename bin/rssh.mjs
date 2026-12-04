@@ -320,7 +320,7 @@ function cmdSet(tokens) {
     chmodIfSecret(target, next);
     process.stdout.write(
       `已保存主机档案 ${name} 到 ${target}：\n${JSON.stringify(maskedHostSummary(entry), null, 2)}\n` +
-      `切换：环境变量 ZCODE_REMOTE_DEFAULT_PROFILE=${name}（影响本会话后续所有 rssh 调用）。\n`,
+      `切换：每条命令带前缀 ZCODE_REMOTE_DEFAULT_PROFILE=${name} rssh <命令>（Bash 各命令 env 独立，无会话级持久切换）。\n`,
     );
     return;
   }
