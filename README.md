@@ -40,7 +40,7 @@ rssh ls -la && rssh "git pull && npm test"    # 干活
 | env | 每次干净；需要环境显式写（`rssh "source .venv/bin/activate && ..."`） |
 | stdin/stdout | 二进制直通：`rssh "tar cf - dist" \| tar xf -`、`rssh "cat a.png" > a.png` |
 | 退出码 | 远程 rc 透传 |
-| 超时 | 默认 110s（宿主 Bash 120s 前先返回）；`ZCODE_RSSH_TIMEOUT_MS` 可调 |
+| 超时 | **无内部超时**——前台由 Bash 工具 timeout 参数管，后台不限；ssh 保活兜底；`ZCODE_RSSH_TIMEOUT_MS` 可设上限 |
 
 ## 配置：rssh --set
 

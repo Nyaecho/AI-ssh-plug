@@ -22,7 +22,7 @@ rssh "cat app.png" > shot.png          # 二进制文件拉取（本地重定向
 - **env 不延续**：每次调用环境干净。需要环境显式写：`rssh "source .venv/bin/activate && python x.py"`。
 - **stdin/stdout 二进制直通**：管道与本地重定向对二进制安全（tar/base64/cat 任意组合）。
 - **退出码透传**：远程 rc 就是 Bash 工具看到的 rc。
-- 默认超时 110s（宿主 Bash 默认 120s 前先返回）；环境变量 `ZCODE_RSSH_TIMEOUT_MS` 可调。
+- **无内部超时**：前台存活期由 Bash 工具 timeout 参数管（默认 120s，可调 600s），后台不限；连接死亡由 ssh 保活 ~45s 自断。环境变量 `ZCODE_RSSH_TIMEOUT_MS` 可设显式上限。
 
 ## 常用操作对照（shell 手艺，非子命令）
 
@@ -52,8 +52,12 @@ ZCODE_REMOTE_DEFAULT_PROFILE=dev rssh git status  # 切换档案（本条命令�
 ```
 
 - 配置文件自动按工作区向上解析；字段级合并（未提供的沿用旧值，`root=`/`sudoPass=` 空值清除）。
-- **sudo 提权**：已配 sudoPass 直接写 `sudo <命令>`（密码经 stdin 自动注入，不进命令行）；
-  未配置且 Windows 本机时需密码会弹输入框（每次都弹，CLI 无跨调用缓存；频繁 sudo 请 `--set sudoPass` 或 NOPASSWD）。密码错误会明确报错，**不要立即重试**（连续错误可能触发锁定）。
+- **sudo 提权**：已配 sudoPass 直接写 `sudo <命令>`（密码经 stdin 自动注入，不进命令行；只注入含
+  sudo 或 {{SUDO_PASS}} 的命令，其余命令 stdin 原样直通）；
+  未配置且 Windows 本机时需密码会弹输入框（含「保存密码」复选框——用户勾选则密码验证通过后以
+  DPAPI 加密写入本次调用解析到的配置文件（sudoPass 值为带版本前缀的密文），此后该工作区不再
+  弹窗；不勾选则每次都弹，频繁 sudo 请 `--set sudoPass` 或 NOPASSWD）。配置文件可安全同步/备份，
+  跨机器/跨用户解密会报明确错误，重新保存即可。密码错误会明确报错，**不要立即重试**（连续错误可能触发锁定）。
 
 ## 远程屏幕：--shot / --annotate（落盘 <workspace>/.zcode/shot/，短名可随时清理）
 

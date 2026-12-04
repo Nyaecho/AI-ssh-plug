@@ -104,6 +104,20 @@ clear_sudo_cache 工具（0.14.0）→ 纯本地作废该档案主机的弹窗�
 下次 sudo 重新弹窗验证——换密码后不必等 15 分钟缓存过期；不建 ssh 连接，主机不可达同样可用。
 ```
 
+#### 4.1.1 CLI 通道差异与 sudo 密码静态加密（DPAPI）
+
+MCP 退役后 CLI（bin/rssh.mjs）是唯一入口，与 4.1 的差异：
+
+- **条件注入（惰性解密）**：仅命令含独立 sudo 词或 {{SUDO_PASS}}（wantsSudoInCommand，与弹窗预检
+  同一正则单源）才解析/解密密码并注入 prelude；其余命令 stdin 字节级直通（首行不再被密码行占用）。
+  读取走 resolveSudoPassAsync（env > 明文存量 > 密文解密）；密文解密要 spawn PowerShell，
+  非 sudo 命令零开销。同步 readSudoPass 对密文返回 null（退役 MCP 同步路径安全降级）。
+- **「保存密码」勾选**：验证通过后经 dpapiProtectForStorage 加密（lib/dpapi.mjs：DPAPI CurrentUser
+  + 应用熵，值形态 dpapi1.<b64>），saveSudoPassForInvoking 落盘到本次调用解析到的配置（顶层或
+  激活档案段）；--set sudoPass 同语义（同步版写入口）。无前缀值为存量明文（只读兼容，新写必加密）。
+- **防护边界**：防配置文件静态泄漏（误提交/同步/拷走/跨用户读取），不防同用户恶意进程（熵常量
+  公开，同用户本可自行 Unprotect）；跨机器/跨用户解密失败 → 明确报错指引重新保存（不可重试契约）。
+
 ### 4.2 edit（乐观并发控制）
 ```
 catWithCksumCommand → 内容 + 末尾 cksum 指纹标记 → splitCksum 拆出 {content, cksum}

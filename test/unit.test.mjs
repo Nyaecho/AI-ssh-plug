@@ -485,12 +485,14 @@ test("classifySudoVerifyResult：弹窗探针三态判定对抗矩阵（verified
   assert.equal(lib.classifySudoVerifyResult(undefined), "unavailable");
 });
 
-test("promptDialogScript：默认/note 两态文案（note 注明上次密码错误与次数、不回显密码、占位符全替换、主机消毒）", () => {
-  const def = lib.promptDialogScript({ host: "devbox" });
-  const note = lib.promptDialogScript({ host: "devbox", note: lib.sudoRetryNote(2) });
-  // 默认态：与历史弹窗文案一致（首行提权说明），不含失败提示——非重试路径行为面逐字保持
+test("promptDialogScript：默认/note 两态文案（note 注明上次密码错误与次数、显示调用目录与写入路径、不回显密码、占位符全替换、主机消毒）", () => {
+  const def = lib.promptDialogScript({ host: "devbox", cwd: "E:\\w", configPath: "E:\\w\\.zcode\\remote-workspace.json" });
+  const note = lib.promptDialogScript({ host: "devbox", note: lib.sudoRetryNote(2), cwd: "E:\\w", configPath: "E:\\w\\.zcode\\remote-workspace.json" });
+  // 默认态：首行提权说明 + 调用目录/写入路径展示；"15 分钟内存"承诺已删（对 CLI 单进程不成立）
   assert.ok(def.includes("需要 sudo 提权"));
-  assert.ok(def.includes("不写入对话或磁盘"));
+  assert.ok(def.includes("调用目录：E:\\w"));
+  assert.ok(def.includes("E:\\w\\.zcode\\remote-workspace.json"));
+  assert.ok(!def.includes("15 分钟"));
   assert.ok(!def.includes("密码错误"));
   // note 态：注明上次密码错误与连续次数（跨调用重试，0.14.0），主机名仍在场
   assert.ok(note.includes("上次密码错误（第 2 次连续），请重新输入"));
@@ -498,7 +500,7 @@ test("promptDialogScript：默认/note 两态文案（note 注明上次密码错
   assert.ok(!note.includes("需要 sudo 提权"));
   // 占位符全部替换：不残留任何 __XXX__ 标记（残留会原样显示给用户）
   for (const s of [def, note]) {
-    assert.ok(!s.includes("__LABEL__") && !s.includes("__CREDMSG__") && !s.includes("__NOTE__") && !s.includes("__HOST__"));
+    assert.ok(!s.includes("__LABEL__") && !s.includes("__CREDMSG__") && !s.includes("__NOTE__") && !s.includes("__HOST__") && !s.includes("__CWD__") && !s.includes("__CFG__"));
   }
   // 主机消毒：引号/空白剔除（与 sanitizeHostName 同源），不破坏 PowerShell 字符串
   const dirty = lib.promptDialogScript({ host: 'my "host" x' });
@@ -513,6 +515,10 @@ test("promptDialogScript：默认/note 两态文案（note 注明上次密码错
   const evil2 = lib.promptDialogScript({ host: "h", note: 'q1"q2$q3' });
   assert.ok(!evil2.includes('q1"q2') && !evil2.includes("$q3"));
   assert.ok(evil2.includes("q1q2q3"));
+  // cwd/configPath 防御性 scrub：路径仅用于展示，剔除对 PowerShell 双引号串有义的字符
+  const evilPath = lib.promptDialogScript({ host: "h", cwd: 'c"d`ir$x', configPath: "p'q" });
+  assert.ok(!evilPath.includes('c"d') && !evilPath.includes("$x") && !evilPath.includes("p'q"));
+  assert.ok(evilPath.includes("cdir") && evilPath.includes("pq"));
 });
 
 test("promptLocalPassword 执行体触达（spawn 桩注入，零真进程零弹窗）：E1 防回归", async () => {
@@ -532,25 +538,49 @@ test("promptLocalPassword 执行体触达（spawn 桩注入，零真进程零弹
       kill: () => {},
       on: (ev, cb) => { if (ev === "close") onClose = cb; },
     };
-    // 执行体同步注册完 data/close 处理器后再放行，模拟"用户输入密码并点确定后进程退出"
+    // 执行体同步注册完 data/close 处理器后再放行，模拟"用户输入密码、勾选保存并点确定后进程退出"
     setImmediate(() => {
-      if (onData) onData(Buffer.from("typed-password\n"));
+      if (onData) onData(Buffer.from("typed-password\n1\n"));
       if (onClose) onClose(0);
     });
     return child;
   };
   const v = await lib.promptLocalPassword({
-    host: "devbox", note: lib.sudoRetryNote(2), spawnFn: fakeSpawn, timeoutMs: 1000,
+    host: "devbox", note: lib.sudoRetryNote(2), cwd: "E:\\w", configPath: "E:\\w\\.zcode\\remote-workspace.json",
+    spawnFn: fakeSpawn, timeoutMs: 1000,
   });
-  // 执行体完整可达：脚本构建行不抛错、桩进程生命周期接线正确、输出被取回
-  assert.equal(v, "typed-password");
+  // 执行体完整可达：脚本构建行不抛错、桩进程生命周期接线正确、输出被取回（返回 { pass, save }）
+  assert.deepEqual(v, { pass: "typed-password", save: true });
   assert.ok(captured, "spawn 桩必须被调用（promptDialogScript 调用点可达）");
   assert.equal(captured.cmd, "powershell");
   assert.equal(captured.opts.windowsHide, false);
   const script = captured.args[captured.args.length - 1];
   assert.ok(script.includes("上次密码错误（第 2 次连续），请重新输入"));
   assert.ok(script.includes("devbox"));
-  assert.ok(!script.includes("__LABEL__") && !script.includes("__NOTE__") && !script.includes("__HOST__"));
+  assert.ok(script.includes("调用目录：E:\\w"));
+  assert.ok(script.includes("保存密码"));
+  assert.ok(!script.includes("__LABEL__") && !script.includes("__NOTE__") && !script.includes("__HOST__") && !script.includes("__CWD__"));
+  // 未勾选保存：输出单行（无第 2 行 '1'）→ save=false；回退 Get-Credential 框同此形状
+  let captured2 = null;
+  const fakeSpawn2 = (cmd, args, opts) => {
+    captured2 = { cmd, args, opts };
+    let onData = null;
+    let onClose = null;
+    const child = {
+      stdout: { on: (ev, cb) => { if (ev === "data") onData = cb; } },
+      stdin: { write: () => {}, end: () => {} },
+      kill: () => {},
+      on: (ev, cb) => { if (ev === "close") onClose = cb; },
+    };
+    setImmediate(() => {
+      if (onData) onData(Buffer.from("typed-password\n"));
+      if (onClose) onClose(0);
+    });
+    return child;
+  };
+  const v2 = await lib.promptLocalPassword({ host: "devbox", spawnFn: fakeSpawn2, timeoutMs: 1000 });
+  assert.deepEqual(v2, { pass: "typed-password", save: false });
+  assert.ok(captured2, "spawn 桩必须被调用（未勾选分支）");
 });
 
 test("sudo 连续失败计数与 sudoRetryNote：按主机递增/成功清零/主机隔离，模板+数字防御钳制", () => {

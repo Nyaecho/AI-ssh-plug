@@ -243,6 +243,8 @@ toolAnnotate 处理器（预检 + setsid 启动两段 sshRun）→ 集成三路�
   插值（25 秒处 = 常量/1000）；grep maxResults"默认 200" → `GREP_DEFAULT_MAX_RESULTS` 迁入
   lib/remote-fs.mjs（grepCommand 同域），mcp-server toolGrep 的内联 `?? 200` 改引用；set_config
   sudoPrompt"15 分钟" → lib/prompt.mjs `PROMPT_CACHE_MS` 导出插值（分钟 = 常量/60000）。
+  （历史记录：该耦合已随 MCP 退役与弹窗改版失效——弹窗文案不再提 15 分钟（对 CLI 单进程不成立），
+  跨调用免弹改为弹窗「保存密码」勾选落盘（saveSudoPassForInvoking）或 --set sudoPass。）
   渲染产物均逐字节一致（插值前后对比存证）。至此 tool-defs 全部数值型"文本×常量"耦合清偿完毕
   （read/task_logs 的 offset"从 1 开始/1 起始"属翻页约定、timeoutMs 描述中"宿主约 30s"属宿主侧
   事实，均不属本类耦合）。

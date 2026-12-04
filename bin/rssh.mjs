@@ -15,16 +15,17 @@ import {
   annotateAliveFailureMessage, annotateDuration, annotateEnvDiscoveryCommand, annotateLaunchCommand,
   annotateOverlayScript, cdPrefix, chmodIfSecret, classifyAnnotateFailure, classifySudoVerifyResult, clamp,
   clearSudoAuthFailureCount, CM_FAILURE_RE, composeRsshExec, CONFIG_BASENAME, configCandidates,
-  controlMasterArgs, controlMasterSocketPath, DEFAULT_TIMEOUT_MS, effectiveSudoPass, ensureRsshInstall,
+  controlMasterArgs, controlMasterSocketPath, DEFAULT_TIMEOUT_MS, dpapiProtectForStorage,
+  dpapiProtectForStorageSync, ensureRsshInstall,
   ensureSkillInstall,
   FAST_CONNECT_TIMEOUT, isActive, isPng as isPngImage, isPromptSupported, loadCarriedCwdFor, maskedHostSummary,
   mergeHostFields, notConfiguredMessage, parseAnnotateAlive, parseAnnotateEnv, parseScreenshotFailure,
   parseSetArgs, pngDimensions as pngImageDimensions, promptConfigDialog, promptLocalPassword,
-  readCmOff, readRawStdin, readSudoPass, recordSudoAuthFailure, resolveConfig, requoteArgv, RSSH_DEFAULT_TIMEOUT_MS,
-  RSSH_DIRNAME, RSSH_TIMEOUT_ENV, sanitizeMarks, sanitizeShotName, saveCarriedCwdFor, saveConfig,
+  readCmOff, readRawStdin, readSudoPass, recordSudoAuthFailure, resolveConfig, resolveSudoPassAsync, requoteArgv,
+  RSSH_DIRNAME, RSSH_TIMEOUT_ENV, sanitizeMarks, sanitizeShotName, saveCarriedCwdFor, saveConfig, saveSudoPassForInvoking,
   screenshotCascadeScript, shQuote, shotDefaultName, shotDirFor, SHOT_DEFAULT_MAX_WIDTH, SHOT_MAX_BYTES,
   shouldPromptForSudo, sshErrorHint, sshRun, sshSupportsControlMaster, stripCwdMarker, sudoAuthFailureCount,
-  sudoRetryNote, sudoVerifyCommand, uninstallRssh, writeCmOff,
+  sudoRetryNote, sudoVerifyCommand, uninstallRssh, wantsSudoInCommand, writeCmOff,
 } from "../lib/common.mjs";
 
 // 脚本自身所在插件根（setup 写指针用；经 shim 调用时指针才是入口，两者必须一致）
@@ -86,17 +87,28 @@ function cmArgsFor(config) {
 }
 
 
-// ---------- sudo 弹窗补齐（镜像 mcp-server 的单发验证流；CLI 进程单次生命周期：无并发共享、
-// 无跨调用缓存与失败计数记忆——每次 sudo 都重新验证，SKILL.md 已注明） ----------
+// ---------- sudo 弹窗补齐（单发验证流；CLI 进程单次生命周期：无并发共享、
+// 无跨调用缓存与失败计数记忆——跨调用免弹靠弹窗「保存密码」勾选落盘或 --set sudoPass） ----------
+// 弹窗文案要显示的两个路径：调用目录（cwd）与密码将写入的配置文件（本次解析到的那份，无则兜底首选）
+function sudoPassSaveTarget(cwd) {
+  try {
+    const resolved = resolveConfig(cwd);
+    return path.resolve(resolved.path || configCandidates(cwd)[0]);
+  } catch { return ""; }
+}
+
 async function acquireSudoPassOrThrow(config) {
   const countBefore = sudoAuthFailureCount(config.host);
-  const pass = await promptLocalPassword({
+  const prompted = await promptLocalPassword({
     host: config.host,
     note: countBefore > 0 ? sudoRetryNote(countBefore) : "",
+    cwd: process.cwd(),
+    configPath: sudoPassSaveTarget(process.cwd()),
   });
-  if (!pass) {
+  if (!prompted || !prompted.pass) {
     throw new Error("sudo 密码弹窗已取消或超时，未获得密码，本次命令未执行。请重试并在弹窗中输入正确密码；若不便交互输入，可配置 sudoPass（rssh --set sudoPass=...）或改用 sudoers NOPASSWD");
   }
+  const { pass, save } = prompted;
   const probe = await sshRun(config, sudoVerifyCommand(), {
     input: `${pass}\n`,
     timeoutMs: 5000,
@@ -105,6 +117,18 @@ async function acquireSudoPassOrThrow(config) {
   const verdict = classifySudoVerifyResult(probe);
   if (verdict === "verified") {
     clearSudoAuthFailureCount(config.host);
+    if (save) {
+      // 只写 stderr：cmdExec 的 stdout 是二进制直通通道（tar/cat > 本地文件），本地文案不得混入。
+      // 加密语义在写入口单源（dpapiProtectForStorage：win32 → dpapi1 密文；不支持/失败 → 明文回退 + note）
+      try {
+        const enc = await dpapiProtectForStorage(pass);
+        const { target, where } = saveSudoPassForInvoking(process.cwd(), enc.value);
+        const form = enc.encrypted ? "DPAPI 加密密文" : "明文";
+        process.stderr.write(`已按弹窗勾选把 sudo 密码（${form}）写入 ${target}（${where}）——此后该工作区 sudo 不再弹窗。${enc.note ? enc.note + "。" : ""}清除：rssh --set sudoPass=\n`);
+      } catch (err) {
+        process.stderr.write(`sudo 密码未能保存（不影响本次执行，下次仍会弹窗）：${err.message}\n`);
+      }
+    }
     return pass;
   }
   if (verdict === "unavailable") {
@@ -120,19 +144,32 @@ async function cmdExec(tokens) {
   const command = requoteArgv(tokens);
   if (command === "") die("rssh: 缺少命令（用法：rssh <任意 shell 命令>；配置用 rssh --set key=value）", 2);
   const config = loadConfig();
-  let sudoPass = effectiveSudoPass(config);
-  if (!sudoPass && shouldPromptForSudo({ config, command, supported: isPromptSupported() })) {
-    // 无可用密码且命令含独立 sudo：sudo -n true 预检（免密可用/网络失败都不弹窗），确需密码再弹窗验证
-    const check = await sshRun(config, `${cdPrefix(config)}command sudo -n true 2>/dev/null`, {
-      timeoutMs: 10000,
-      connectTimeout: FAST_CONNECT_TIMEOUT,
-    });
-    if (!check.failed && check.code !== 0) sudoPass = await acquireSudoPassOrThrow(config);
+  // 条件注入（惰性解密）：只有命令真正用到 sudo（独立词或 {{SUDO_PASS}} 占位符，判定单源
+  // wantsSudoInCommand）才解析/解密密码——dpapi1 密文的解密要 spawn PowerShell，不能让每条
+  // 命令付费；不含 sudo 的命令 stdin 首行不再被密码占用（存量行为：配置密码后所有命令都吃
+  // prelude，"cat > f" 类消费 stdin 的命令会把密码写进文件首行——本重构顺带修复）。
+  let sudoPass = null;
+  if (wantsSudoInCommand(command)) {
+    try {
+      sudoPass = await resolveSudoPassAsync(config);
+    } catch (err) {
+      die(err.message, 1); // 解密失败不可重试（跨机器/跨用户/损坏），文案自带重新保存指引
+    }
+    if (!sudoPass && shouldPromptForSudo({ config, command, supported: isPromptSupported() })) {
+      // 无可用密码且命令含独立 sudo：sudo -n true 预检（免密可用/网络失败都不弹窗），确需密码再弹窗验证
+      const check = await sshRun(config, `${cdPrefix(config)}command sudo -n true 2>/dev/null`, {
+        timeoutMs: 10000,
+        connectTimeout: FAST_CONNECT_TIMEOUT,
+      });
+      if (!check.failed && check.code !== 0) sudoPass = await acquireSudoPassOrThrow(config);
+    }
   }
   const ws = process.cwd();
   const lastCwd = loadCarriedCwdFor(ws, { home: HOME });
-  const timeoutRaw = Number(process.env[RSSH_TIMEOUT_ENV] ?? RSSH_DEFAULT_TIMEOUT_MS);
-  const timeoutMs = clamp(Number.isFinite(timeoutRaw) && timeoutRaw > 0 ? timeoutRaw : RSSH_DEFAULT_TIMEOUT_MS, 1000, 600000);
+  // 默认无内部超时（生命周期由宿主 Bash 管理：前台 timeout 参数默认 120s/最大 600s，后台不限；
+  // 连接死亡由 ssh ServerAliveInterval 保活 ~45s 自断兜底）。ZCODE_RSSH_TIMEOUT_MS 可设显式上限。
+  const envRaw = Number(process.env[RSSH_TIMEOUT_ENV]);
+  const timeoutMs = Number.isFinite(envRaw) && envRaw > 0 ? clamp(envRaw, 1000, 600000) : 0;
   // stdin 二进制直通（TTY = 空内容，绝不等待交互输入）；sudo 密码行由 composeRsshExec 前置
   const stdinBuf = process.stdin.isTTY ? Buffer.alloc(0) : await readRawStdin();
   const composed = composeRsshExec(config, { command, stdin: stdinBuf, lastCwd, sudoPass });
@@ -250,6 +287,13 @@ function cmdSet(tokens) {
     }
     params.sudoPrompt = params.sudoPrompt === "true";
   }
+  // 写入口统一加密（与弹窗保存同源语义）：非空 sudoPass → dpapi1 密文；不支持/失败回退明文 + stderr 说明。
+  // 空值（清除语义）不加密，交由 mergeHostFields 原有逻辑。
+  if (typeof params.sudoPass === "string" && params.sudoPass !== "") {
+    const enc = dpapiProtectForStorageSync(params.sudoPass);
+    params.sudoPass = enc.value;
+    if (enc.note) process.stderr.write(enc.note + "\n");
+  }
   const resolved = resolveConfig(process.cwd());
   const old = resolved.config && isActive(resolved.config) ? resolved.config : {};
   const target = path.resolve(resolved.path || configCandidates(process.cwd())[0]);
@@ -287,7 +331,7 @@ function cmdSet(tokens) {
   process.stdout.write(
     `已保存配置到 ${target}：\n${JSON.stringify(maskedHostSummary(next), null, 2)}\n` +
     `主机档案：${Object.keys(next.hosts ?? {}).join("、") || "无"}\n` +
-    `验证：rssh echo ok。配置 sudoPass 后 sudo 与 root-only 读写自动提权（密码仅经 stdin）。\n`,
+    `验证：rssh echo ok。配置 sudoPass 后 sudo 与 root-only 读写自动提权（密码仅经 stdin；win32 下以 DPAPI 加密落盘）。\n`,
   );
 }
 
