@@ -14,18 +14,18 @@ import { fileURLToPath } from "node:url";
 import {
   annotateAliveFailureMessage, annotateDuration, annotateEnvDiscoveryCommand, annotateLaunchCommand,
   annotateOverlayScript, cdPrefix, chmodIfSecret, classifyAnnotateFailure, classifySudoVerifyResult, clamp,
-  clearSudoAuthFailureCount, CM_FAILURE_RE, composeRsshExec, CONFIG_BASENAME, configCandidates,
-  controlMasterArgs, controlMasterSocketPath, DEFAULT_TIMEOUT_MS, dpapiProtectForStorage,
-  dpapiProtectForStorageSync, ensureRsshInstall,
-  ensureSkillInstall,
-  FAST_CONNECT_TIMEOUT, isActive, isPng as isPngImage, isPromptSupported, loadCarriedCwdFor, maskedHostSummary,
-  mergeHostFields, notConfiguredMessage, parseAnnotateAlive, parseAnnotateEnv, parseScreenshotFailure,
-  parseSetArgs, pngDimensions as pngImageDimensions, promptConfigDialog, promptLocalPassword,
-  readCmOff, readRawStdin, readSudoPass, recordSudoAuthFailure, resolveConfig, resolveSudoPassAsync, requoteArgv,
-  RSSH_DIRNAME, RSSH_TIMEOUT_ENV, sanitizeMarks, sanitizeShotName, saveCarriedCwdFor, saveConfig, saveSudoPassForInvoking,
-  screenshotCascadeScript, shQuote, shotDefaultName, shotDirFor, SHOT_DEFAULT_MAX_WIDTH, SHOT_MAX_BYTES,
-  shouldPromptForSudo, sshErrorHint, sshRun, sshSupportsControlMaster, stripCwdMarker, sudoAuthFailureCount,
-  sudoRetryNote, sudoVerifyCommand, uninstallRssh, wantsSudoInCommand, writeCmOff,
+  clearSudoAuthFailureCount, CM_FAILURE_RE, composeRsshExec, composeRsshStdinExec, CONFIG_BASENAME,
+  configCandidates, controlMasterArgs, controlMasterSocketPath, DEFAULT_TIMEOUT_MS, dpapiProtectForStorage,
+  dpapiProtectForStorageSync, ensureRsshInstall, ensureSkillInstall, FAST_CONNECT_TIMEOUT, isActive,
+  isPng as isPngImage, isPromptSupported, loadCarriedCwdFor, maskedHostSummary, mergeHostFields,
+  notConfiguredMessage, parseAnnotateAlive, parseAnnotateEnv, parseScreenshotFailure, parseSetArgs,
+  pngDimensions as pngImageDimensions, promptConfigDialog, promptLocalPassword, readCmOff, readRawStdin,
+  readSudoPass, recordSudoAuthFailure, remoteJoin, resolveConfig, resolveProfileConfig, resolveRemotePath,
+  requoteArgv, RSSH_DIRNAME, RSSH_TIMEOUT_ENV, sanitizeMarks, sanitizeShotName, saveCarriedCwdFor,
+  saveConfig, saveSudoPassForInvoking, screenshotCascadeScript, shQuote, shotDefaultName, shotDirFor,
+  SHOT_DEFAULT_MAX_WIDTH, SHOT_MAX_BYTES, STDIN_TRANSPORT_THRESHOLD, shouldPromptForSudo, splitCksum,
+  sshErrorHint, sshRun, sshSupportsControlMaster, sudoAuthFailureCount, sudoRetryNote, sudoVerifyCommand,
+  uninstallRssh, walkLocal, wantsSudoInCommand, writeCmOff,
 } from "../lib/common.mjs";
 
 // 脚本自身所在插件根（setup 写指针用；经 shim 调用时指针才是入口，两者必须一致）
@@ -172,17 +172,29 @@ async function cmdExec(tokens) {
   const timeoutMs = Number.isFinite(envRaw) && envRaw > 0 ? clamp(envRaw, 1000, 600000) : 0;
   // stdin 二进制直通（TTY = 空内容，绝不等待交互输入）；sudo 密码行由 composeRsshExec 前置
   const stdinBuf = process.stdin.isTTY ? Buffer.alloc(0) : await readRawStdin();
-  const composed = composeRsshExec(config, { command, stdin: stdinBuf, lastCwd, sudoPass });
-  const extra = cmArgsFor(config);
-  // stdout 走 raw 通道（stdoutBuf 原始字节回写）：文本无损、二进制安全——
-  // `rssh "tar cf - dir" | tar xf -` 与 `rssh "cat f.png" > local.png` 天然可用
+  // 传输选择（1.0.0 aliyserver 实测：部分 sshd/云盾组件解析超长 exec 串段错误砸死 sshd，
+  // ~700 字节门槛、255+零 stderr；stdin 通道免疫）：
+  // - 预判：传输 A 的组合串超 STDIN_TRANSPORT_THRESHOLD → 直接走传输 B（b64 脚本走 stdin）
+  // - 特征降级：传输 A 失败且 exit 255 + stderr 全空（sshd 被静默砸死的独有签名；auth 失败/
+  //   不可达/mux 噪音都有 stderr）→ 用传输 B 重试一次
+  // - off 缓存误伤排除：shield 崩溃不是 CM 的锅，writeCmOff 不因它触发（cmBroken 只认 CM 族）
+  const composedA = composeRsshExec(config, { command, stdin: stdinBuf, lastCwd, sudoPass });
+  const useStdin = Buffer.byteLength(composedA.command, "utf8") > STDIN_TRANSPORT_THRESHOLD;
+  let remote = composedA.command;
+  let input = composedA.input;
+  if (useStdin) {
+    const b = composeRsshStdinExec(config, { command, stdin: stdinBuf, lastCwd, sudoPass });
+    remote = b.remote;
+    input = b.input;
+  }
+  const extra = useStdin ? null : cmArgsFor(config);
   // CM 故障检测（0.18 真机教训：MSYS2 ssh 会"带病成功"——mux reset 后自动 disabling
-  // multiplexing 直连，exit 0 但 stderr 带噪音且 socket 残留）。所以无论成败，stderr 命中
-  // CM 故障族即写 off 缓存（此后本机对该主机直连，不再吃噪音）；仅在失败时才需要降级重试。
+  // multiplexing 直连，exit 0 但 stderr 带噪音且 socket 残留）。无论成败，stderr 命中
+  // CM 故障族即写 off 缓存（此后本机对该主机直连，不再吃噪音）。
   // 流式模式（stdout 原始字节实时直通——二进制安全 + 宿主后台缓冲随到随收=长任务直播；
   // stderr 行缓冲直通，cwd 标记行剥离并在此保存延续状态）
-  let r = await sshRun(config, composed.command, {
-    input: composed.input, timeoutMs, extraArgs: extra, stream: true,
+  let r = await sshRun(config, remote, {
+    input, timeoutMs, extraArgs: extra, stream: true,
     onCwd: (cwd) => saveCarriedCwdFor(ws, cwd, { home: HOME }),
   });
   const cmBroken = Boolean(extra) && CM_FAILURE_RE.test(r.stderr ?? "");
@@ -191,7 +203,18 @@ async function cmdExec(tokens) {
   // 或许可用），也不浪费一次注定失败的重试
   const hostUnreachable = /connect to host .*: (connection timed out|connection refused|no route to host)/i.test(r.stderr ?? "");
   if (cmBroken && r.failed && !hostUnreachable) {
-    r = await sshRun(config, composed.command, { input: composed.input, timeoutMs, extraArgs: null, stream: true });
+    r = await sshRun(config, remote, { input, timeoutMs, extraArgs: null, stream: true });
+  }
+  // shield 特征降级：传输 A 失败 + 255 + 零 stderr → 传输 B 重试一次。不写任何持久标记：
+  // shield 崩溃与 CM 无关（不误写 off）；600 预判已让 >600 字节的命令下次直接走 B，
+  // 600-700 灰区至多撞一次
+  const shieldCrash = r.failed && r.code === 255 && (r.stderr ?? "").trim() === "" && !hostUnreachable;
+  if (shieldCrash && !useStdin) {
+    const b = composeRsshStdinExec(config, { command, stdin: stdinBuf, lastCwd, sudoPass });
+    r = await sshRun(config, b.remote, {
+      input: b.input, timeoutMs, extraArgs: null, stream: true,
+      onCwd: (cwd) => saveCarriedCwdFor(ws, cwd, { home: HOME }),
+    });
   }
   if (r.failed) {
     // 流式模式下 stderr 已实时外吐（含 ssh 自己的分级尝试过程），失败文案只补 hint 与

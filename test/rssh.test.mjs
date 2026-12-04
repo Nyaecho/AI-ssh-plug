@@ -274,3 +274,28 @@ test('cmOffFlagPath/readCmOff/writeCmOff：写后读 true、互不串扰、写�
   assert.equal(existsSync(sock), false);
   rmSync(home, { recursive: true, force: true });
 });
+
+// ---------- 传输 B：stdin 通道（防超长 exec 串砸死 sshd） ----------
+test("composeRsshStdinExec：remote 恒定短 stub、脚本 b64 单行走 stdin、用户 stdin 紧随其后", () => {
+  const b = lib.composeRsshStdinExec({ host: "h", root: "/r" }, { command: "docker ps", stdin: Buffer.from("UD"), lastCwd: "/prev" });
+  assert.equal(b.remote, 'IFS= read -r __RS_S; eval "$(printf %s "$__RS_S" | base64 -d)"');
+  assert.ok(Buffer.isBuffer(b.input));
+  const nl = b.input.indexOf("\n");
+  const b64 = b.input.subarray(0, nl).toString("utf8");
+  const script = Buffer.from(b64, "base64").toString("utf8");
+  assert.ok(script.includes("cd '/prev' 2>/dev/null"));
+  assert.ok(script.includes("eval 'docker ps'"));
+  assert.ok(script.includes("RSSH_CWD"));
+  // 用户 stdin 紧跟脚本行之后（read 逐字节消费不过度预读）
+  assert.equal(b.input.subarray(nl + 1).toString(), "UD");
+});
+
+test("composeRsshStdinExec：sudoPass 以 shQuote 字面量嵌入脚本（b64 内），永不出现于 remote/input 明文", () => {
+  const pass = "p'w";
+  const b = lib.composeRsshStdinExec({ host: "h" }, { command: "sudo apt update", sudoPass: pass });
+  assert.ok(!b.remote.includes(pass));
+  const decoded = Buffer.from(b.input.toString("utf8").split("\n")[0], "base64").toString("utf8");
+  assert.ok(decoded.includes("sudo() {"));
+  assert.ok(decoded.includes("__RS_PASS=" + lib.shQuote(pass)));
+  assert.ok(decoded.includes("eval 'sudo apt update'"));
+});
