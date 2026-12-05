@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   annotateAliveFailureMessage, annotateDuration, annotateEnvDiscoveryCommand, annotateLaunchCommand,
   annotateOverlayScript, cdPrefix, chmodIfSecret, classifyAnnotateFailure, classifySudoVerifyResult, clamp,
-  clearSudoAuthFailureCount, CM_FAILURE_RE, composeRsshExec, composeRsshStdinExec, CONFIG_BASENAME,
+  clearSudoAuthFailureCount, cmdUa, CM_FAILURE_RE, composeRsshExec, composeRsshStdinExec, CONFIG_BASENAME,
   configCandidates, controlMasterArgs, controlMasterSocketPath, DEFAULT_TIMEOUT_MS, dpapiProtectForStorage,
   dpapiProtectForStorageSync, ensureRsshInstall, ensureSkillInstall, FAST_CONNECT_TIMEOUT, isActive,
   isPng as isPngImage, isPromptSupported, loadCarriedCwdFor, maskedHostSummary, mergeHostFields,
@@ -40,6 +40,10 @@ const USAGE = `rssh — 带工作区配置的 ssh 通道（agent 用 Bash 直接
                 远程截图落 <workspace>/.zcode/shot/<短名>.png（缺省 HHmmss 时间名），Read 看图
       rssh --annotate [marks.json路径] [--imgw=W] [--imgh=H] [--dur=ms]
                 物理屏幕标注（marks 缺省 .zcode/shot/marks.json，Write 覆盖式更新；坐标来自截图）
+      rssh --ua-setup | --ualaunch <exe> [args...] | --ua <steps.json> [--ua-pull]
+                | --uashot <win> [名] | --uaclick <win> <x> <y> [dbl|r] | --uakey <win> <vk>
+                | --uauni <字符|码点> | --uacombo <修饰键vk> <键vk>
+                VM 内 GUI 自动化（Windows 远程；用法与 agent 循环见 SKILL.md「远程 GUI 自动化」段）
       rssh <任意 shell 命令>     其余一切原样传入远程（镜像本地 Bash：cd 延续、退出码透传、
                                 stdin/stdout 二进制直通——tar/base64 管道与本地重定向可用）
 
@@ -141,6 +145,12 @@ async function acquireSudoPassOrThrow(config) {
 
 // ---------- exec（默认路径：--set 之外的一切原样透传） ----------
 async function cmdExec(tokens) {
+  // --ua* 动词族（VM 内 GUI 自动化，lib/ua.mjs）：在透传组装前拦截。shim 对未知动词原样
+  // 透传到本函数（--ua* 不占 shim 白名单，一字节未改），直接 node 调用同路径——两条入口一致。
+  // 现有路径（--set/--shot/--annotate/普通命令）零改动
+  if (/^--ua/.test(String(tokens?.[0] ?? ""))) {
+    return cmdUa(tokens, { die, cwd: process.cwd(), pluginRoot: PLUGIN_ROOT });
+  }
   const command = requoteArgv(tokens);
   if (command === "") die("rssh: 缺少命令（用法：rssh <任意 shell 命令>；配置用 rssh --set key=value）", 2);
   const config = loadConfig();

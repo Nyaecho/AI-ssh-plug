@@ -1511,3 +1511,95 @@ test("parseAnnotateAlive/annotateAliveFailureMessage：SHOWN 门槛两分支、t
   assert.ok(excerptLines.length <= lib.ANNOTATE_ALIVE_EXCERPT_LINES, "摘录行数封顶");
   assert.ok(longMsg.includes("line29"), "摘录保尾");
 });
+
+// ---------- UA 域（--ua* Windows 远程 GUI 自动化，1.1.0） ----------
+const mouse2Path = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "tools", "mouse2.ps1");
+const mouse2 = readFileSync(mouse2Path, "utf8");
+
+test("uaDirFor：显式 uaDir 覆盖 > root+/ua 派生，尾斜杠剥除，两者皆无报错", () => {
+  assert.equal(lib.uaDirFor({ uaDir: "/c/Users/Neko/ua" }), "/c/Users/Neko/ua");
+  assert.equal(lib.uaDirFor({ uaDir: "/c/Users/Neko/ua/" }), "/c/Users/Neko/ua");
+  assert.equal(lib.uaDirFor({ uaDir: "   ", root: "/srv/app" }), "/srv/app/ua");
+  assert.equal(lib.uaDirFor({ root: "/srv/app/" }), "/srv/app/ua");
+  assert.equal(lib.uaDirFor({ uaDir: "/x", root: "/srv/app" }), "/x"); // 显式优先于派生
+  assert.throws(() => lib.uaDirFor({}), /无法确定 uaDir/);
+  assert.throws(() => lib.uaDirFor(null), /无法确定 uaDir/);
+});
+
+test("uaDirWindows：POSIX → Windows 形态换算、已是 Windows 形态原样归一斜杠", () => {
+  assert.equal(lib.uaDirWindows("/c/Users/Neko/ua"), "C:\\Users\\Neko\\ua");
+  assert.equal(lib.uaDirWindows("\\c\\Users\\Neko\\ua"), "C:\\Users\\Neko\\ua");
+  assert.equal(lib.uaDirWindows("C:\\Users\\Neko\\ua"), "C:\\Users\\Neko\\ua");
+  assert.equal(lib.uaDirWindows("C:/Users/Neko/ua"), "C:\\Users\\Neko\\ua");
+});
+
+test("uaLogProblems：EXC 词与 -FAIL 行命中、正常日志行零误报（与 mouse2.ps1 落盘约定两端同源）", () => {
+  const log = [
+    "12:00:00.000 screen=1920x1080 cursor=100,200",
+    "12:00:01.000 LAUNCH 2026-12-05T12:00:00 exe=notepad args=",
+    "12:00:02.000 appclick win=notepad shot(300,200) scale(1,1) -> phys(300,200) activated=True",
+    "12:00:03.000 EXC no-appshot-meta for notepad",
+    "12:00:04.000 appshot-FAIL window-not-found: mspaint",
+  ].join("\n");
+  const problems = lib.uaLogProblems(log);
+  assert.equal(problems.length, 2);
+  assert.ok(problems[0].includes("EXC"));
+  assert.ok(problems[1].includes("appshot-FAIL"));
+  // 正常行（含 activated=True、时间戳前缀）不误报；空/null 对抗
+  assert.deepEqual(lib.uaLogProblems("screen=1920x1080\nkey vk=13"), []);
+  assert.equal(lib.uaLogProblems("12:00:00.000 EXC start-failed: x\r\n").length, 1); // \r 容忍
+  assert.deepEqual(lib.uaLogProblems(null), []);
+  assert.deepEqual(lib.uaLogProblems(""), []);
+});
+
+test("normalizeUaSteps：appshot/shot 的 name 剥 .png（大写 .PNG 同剥）+ 白名单校验；其余步骤与缺失 name 不动", () => {
+  const ctx = { die: (m, c) => { throw Object.assign(new Error(m), { exitCode: c }); } };
+  const steps = [
+    { t: "appshot", win: "notepad", name: "demo1.png" },
+    { t: "shot", name: "full-2" },
+    { t: "appclick", win: "notepad", x: 1, y: 2 },
+    { t: "wait", ms: 800 },
+    { t: "shot", name: "x.PNG" },
+  ];
+  const out = lib.normalizeUaSteps(ctx, steps);
+  assert.equal(out[0].name, "demo1");
+  assert.equal(out[1].name, "full-2");
+  assert.deepEqual(out[2], { t: "appclick", win: "notepad", x: 1, y: 2 });
+  assert.deepEqual(out[3], { t: "wait", ms: 800 });
+  assert.equal(out[4].name, "x");
+  // name 缺失/空：原样透传（远端既有宽容行为 out/.png，不在推送前引入新报错）
+  const keep = lib.normalizeUaSteps(ctx, [{ t: "shot" }, { t: "appshot", win: "w", name: "" }]);
+  assert.equal(keep[0].name, undefined);
+  assert.equal(keep[1].name, "");
+  // 非法 name：die exit 2（用法错误，与 --uashot 单步糖衣同一校验）
+  assert.throws(() => lib.normalizeUaSteps(ctx, [{ t: "shot", name: "a/b" }]), /产物名/);
+  // 非破坏性：原数组不被原地改写
+  assert.equal(steps[0].name, "demo1.png");
+});
+
+test("mouse2.ps1：资产根由 $PSScriptRoot 派生、硬编码机器路径绝迹（1.1.0 防回归——硬编码曾使非默认 uaDir 部署读不到 steps2.json、done 标记写不出，本端恒超时 exit 4）", () => {
+  assert.ok(mouse2.includes("$ua  = $PSScriptRoot"));
+  assert.ok(!/C:\\+Users\\+[A-Za-z]/i.test(mouse2), "不得残留任何硬编码用户目录");
+  // 协议文件名两端同源：steps2.json 读入、log2.txt / done2.txt 写出（与 lib/ua.mjs 轮询约定一致）
+  assert.ok(mouse2.includes('"$ua\\steps2.json"'));
+  assert.ok(mouse2.includes("log2.txt"));
+  assert.ok(mouse2.includes("done2.txt"));
+});
+
+test("mouse2.ps1：appclick/appdbl/aprclick 三步共用 Resolve-AppStep（换算单源），-FAIL 动词前缀保持各自形态（uaLogProblems 判据面）", () => {
+  assert.ok(mouse2.includes("function Resolve-AppStep"));
+  assert.equal((mouse2.match(/Resolve-AppStep \$s/g) || []).length, 3);
+  for (const verb of ["appclick", "appdbl", "aprclick"]) {
+    assert.ok(mouse2.includes(`"${verb}-FAIL window-not-found: " + $s.win`));
+  }
+  // 截图坐标→物理坐标换算公式只出现一次（提取前曾三处复制）
+  assert.equal((mouse2.match(/m\.rect\.w \/ \[double\]\$m\.imgw/g) || []).length, 1);
+});
+
+test("mouse2.ps1 语法自检：PowerShell 在场时经 AST Parser 解析（对应 screenshot 级联 sh -n / portal py_compile 的先例；无 powershell 环境跳过）", () => {
+  const r = spawnSync("powershell", ["-NoProfile", "-Command",
+    `$err=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${mouse2Path}', [ref]$null, [ref]$err); if($err.Count -eq 0){'OK'}else{'ERR ' + $err.Count}`],
+    { encoding: "utf8", timeout: 60000 });
+  if (r.error || (r.stdout ?? "").trim() === "") return; // PowerShell 缺席的环境（Linux CI）跳过
+  assert.ok((r.stdout ?? "").trim().startsWith("OK"), `语法错误：${r.stdout}`);
+});

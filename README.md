@@ -1,13 +1,14 @@
 # remote-ssh — agent 的 SSH 通道（rssh CLI）
 
 一条替 agent 维护好的 SSH 通道，形态是**带工作区配置的 ssh**：agent 用 Bash 工具直接调用
-`rssh`，**除三个元操作旗标外，之后的一切原样传入远程**——没有子命令动词，agent 把本地 shell
-手艺（管道、heredoc、tar、重定向）原封不动用在远程。
+`rssh`，**除少量元操作旗标（--set/--shot/--annotate/--ua\*）外，之后的一切原样传入远程**——
+没有子命令动词，agent 把本地 shell 手艺（管道、heredoc、tar、重定向）原封不动用在远程。
 
 - **不强制、不接管**：插件不拦截、不引导 agent 的任何本地操作；本地可以零开发环境，也可以
   本机/远程混合协作，目标机器由命令行显式选择（`rssh <命令>` = 远端；无前缀 = 本地）。
 - **远程机器**只需要 sshd，只承担命令本身的算力，不跑 ZCode/agent。
-- **0.x 时代的 MCP 工具面已全面退役归档**（git 历史）；1.0.0 起 = rssh CLI + skill 手册（无钩子、无 MCP）。
+- **0.x 时代的 MCP 工具面已全面退役归档**（git 历史）；1.0.0 起 = rssh CLI + skill 手册（无钩子、
+  无 MCP）；1.1.0 增 `--ua*` Windows 远程 GUI 自动化。
 
 ## 工作原理
 
@@ -63,6 +64,14 @@ rssh --annotate --imgw=1920 --imgh=1080   # marks.json（同目录固定名，Wr
 
 标注画在用户正在看的物理屏幕上（红框+编号、透明点击穿透、默认 5s 消退）——仅教学/指认场景。
 
+## 远程 GUI 自动化：--ua\*（Windows 远程专用）
+
+`--shot/--annotate` 走 Unix（DISPLAY/Wayland）；远程是 Windows 时用 `--ua*` 动词族操作 VM 内
+GUI 程序（截图/点击/键盘）：先 `rssh --ua-setup` 布防（推送步骤引擎 + 建交互计划任务），再
+`--ualaunch`（把 GUI 程序拉到控制台会话）→ `--uashot`（窗口截图+元数据）→ `--uaclick/--uakey/
+--uauni/--uacombo`（操作）→ `--uashot` 验证，或 `--ua steps.json` 批量执行。用法与 agent 循环
+详见 remote-ssh skill「远程 GUI 自动化」段。
+
 ## 长任务
 
 Bash 工具的 `run_in_background` 直跑 `rssh <长命令>`：宿主完成自动唤醒、输出流式可查、
@@ -76,9 +85,10 @@ Bash 工具的 `run_in_background` 直跑 `rssh <长命令>`：宿主完成自�
 ## 组件清单
 
 ```
-bin/rssh.mjs            入口：--set/--shot/--annotate 三元操作 + 透传 exec
-lib/                    领域库（配置解析/ssh 执行/sudo 通道/截图级联/标注/安装布局；零 npm 依赖）
+bin/rssh.mjs            入口：--set/--shot/--annotate 元操作 + --ua* GUI 自动化动词族 + 透传 exec
+lib/                    领域库（配置解析/ssh 执行/sudo 通道/截图级联/标注/GUI 自动化/安装布局；零 npm 依赖）
 skills/remote-ssh/      用法手册（agent 按需读取）
+tools/mouse2.ps1        --ua* 的远端步骤引擎（--ua-setup 推送到远端 <uaDir>/；本机仅存资产）
 commands/               /remote-setup、/remote-status、/help（仅插件安装时可用）
 ~/.zcode/skills/        手册用户级安装（setup 负责，插件卸载后仍被 agent 发现）
 ~/.zcode-rssh/          安装产物：bin/rssh shim、source.txt 指针、state/（cwd 延续、CM socket）

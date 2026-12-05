@@ -6,6 +6,7 @@
 > **归档注记（1.0.0）**：0.x 时代的 MCP 服务器面（20 工具 / stdio JSON-RPC / 任务与通知体系）已全面退役，
 > 本文相应章节保留作设计判例与历史参考；现役架构见 README 与 remote-ssh skill。
 > 现役面 = rssh CLI（bin/ + lib/rssh.mjs）+ skill 手册 + SessionStart 自愈钩子。
+> 1.1.0 新增 --ua\* 动词族（Windows 远程 GUI 自动化，§4.7）。
 
 ## 1. 系统总览
 
@@ -61,6 +62,7 @@ common.mjs ── 桶导出（外部唯一入口，防内部路径耦合）
  ├── transfer.mjs    本地目录递归枚举 walkLocal                  （依赖：仅 node 内置）
  ├── screenshot.mjs  远程屏幕截图（级联命令构建/portal 脚本构建/失败分类/PNG 元信息）（依赖：仅 node 内置）
  ├── annotate.mjs    远程屏幕标注（GTK3 覆盖窗脚本构建/标记消毒/X 会话环境发现/失败分类）（依赖：仅 node 内置）
+ ├── ua.mjs          Windows 远程 GUI 自动化（--ua* 动词族：资产推送/计划任务触发/轮询/产物拉回）（→ ssh, remote-fs, config, screenshot, rssh）
  ├── prompt.mjs      sudo 密码本机弹窗（WinForms→CredUI 兜底）+ 探针三态判定 + 连续失败计数（→ config, ssh, log）
  ├── probe.mjs       status 探针命令构建与输出解析               （→ remote-fs）
  ├── log.mjs         进程级诊断日志（统一 [remote-ssh] stderr 外壳）（依赖：无 import）
@@ -191,6 +193,33 @@ maxWidth/display → screenshotCascadeScript()（级联脚本，诊断只走 std
   （本机不落盘；远端仅两类瞬时落盘：各采集分支 /tmp 中转文件用完即删 + portal ~/图片 源文件读回即删）
 ```
 
+### 4.7 UA（Windows 远程 GUI 自动化，--ua\* 动词族，1.1.0）
+
+```
+--ua-setup（幂等布防）
+  → 推 tools/mouse2.ps1 到远端 <uaDir>/（config.uaDir 显式 > root+/ua 派生，POSIX 形态；
+    引擎内 $ua 由 $PSScriptRoot 派生，与推送目录天然同位——1.1.0 修正：曾硬编码机器路径，
+    非默认 uaDir 部署读不到 steps2.json、done 标记写不出，本端恒超时 exit 4）
+  → 推 runmouse2.vbs / runjob.vbs（wscript 隐藏拉起 PowerShell，schtasks 直跑 powershell 会闪黑窗）
+  → schtasks /create 重建交互任务 umouse2（步骤引擎）/ uajob（GUI 启动器）：/it /rl HIGHEST
+    （任务跑在控制台会话，GUI 窗口真实可见——ssh 会话直拉 GUI 无桌面，这是 uajob 存在的理由）
+
+单次操作（--uashot/--uaclick/--ua/--uauni/...）
+  → steps2.json 推送（appshot/shot 的 name 过 normalizeUaSteps：剥 .png 后缀 + 白名单——
+    远端按 out/<name>.png 追加扩展名落盘，name 带 .png 会两头错位）
+  → 一条 ssh：schtasks /end 清残留 → rm done 标记 → /run → 250ms 步进轮询 done2.txt
+    （默认 30s；批量按 wait 总和 + 20s 余量放宽，120s 封顶）
+  → 读 out/log2.txt：EXC/-FAIL 行命中 → exit 3 定形失败（常见根因指引：先 --ualaunch/核对进程名）
+  → 产物 PNG 经 cat raw 通道拉回 <workspace>/.zcode/shot/ua/；--uashot 另拉 appshot 元数据
+    JSON 打印到 stdout（坐标换算基准，agent 循环 = uashot → Read 算坐标 → 操作 → 再 uashot 验证）
+
+关键防坑（真机实证，两端同源）：
+  MSYS 路径转换——远端默认 shell 是 Git Bash，schtasks 等 native exe 的 /开关 会被 MSYS 改写
+  成 Git 安装路径，所有远端 native 命令统一加 MSYS_NO_PATHCONV=1 + MSYS2_ARG_CONV_EXCL='*'
+  双保险前缀；schtasks 中文输出是控制台码页（GBK）字节，成功路径只按退出码回报，失败路径
+  经远端 iconv 转 UTF-8 后带回。
+```
+
 ## 5. 设计决策与权衡
 
 | 决策 | 备选 | 理由 |
@@ -206,6 +235,7 @@ maxWidth/display → screenshotCascadeScript()（级联脚本，诊断只走 std
 | GNOME 截图走 xdg-desktop-portal 备胎 | org.gnome.Shell.Screenshot dbus 直连 | GNOME 47+/50 封杀直连（真机 AccessDenied 实证），portal 是标准接口且桌面无关；代价是远端瞬时落盘一张（读回即删——portal 只认文件 URI、无法流式，0.17.0 事实性登记） |
 | 截图采集统一"写 /tmp 瞬时文件 + finish < $T"（E3） | `采集器 \| finish` 管道直传 stdout | POSIX sh 无 pipefail，管道退出码取自 finish（cat），采集器失败被吞成"exit 0 + 空 stdout"假成功（isPng 报"不是 PNG"掩盖根因、portal 兜底永不尝试）；中转文件让采集退出码可判定（scrot/portal 分支先例推广）；代价是每分支一次 mktemp（用完即删，README/§4.6 落盘登记口径一致） |
 | Wayland 会话跳过 X11 采集器（E3，WL 单源判据） | 无守卫先试 import | XWayland rootless 根窗口不含真实桌面，免 cookie 配置下 import 抓到空图/X 窗口图的合法 PNG 假成功（isPng 拦不住）；守卫只作用于 Wayland 信号在场的机器，纯 X11 行为不变；判据单源使分支 2/3 互斥完备，无漂移面 |
+| GUI 启动走 schtasks 交互任务（/it /rl HIGHEST） | ssh 会话直接拉 GUI 进程 | ssh 会话无桌面（Session 0/无交互站），GUI 窗口不可见不可注入；计划任务跑在控制台会话，窗口真实可见。代价：一次 --ua-setup 布防 + 每次操作经任务触发（/end 清残留 → /run → done 标记轮询），轮询窗口有界（默认 30s/批量放宽 120s） |
 
 ## 6. 安全不变量（修改代码时必须保持）
 

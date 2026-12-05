@@ -1,6 +1,6 @@
 ---
 name: remote-ssh
-description: 远程主机操作手册。当用户要求在远程/SSH 主机上执行命令、读写远程文件、本机⇄远程互传文件、查看远程屏幕（截图/标注）时读取本手册并按其调用 rssh。仅涉及本地操作时不使用本 skill。
+description: 远程主机操作手册。当用户要求在远程/SSH 主机上执行命令、读写远程文件、本机⇄远程互传文件、查看远程屏幕（截图/标注）、操作远程 GUI 程序（窗口截图/点击/键盘输入自动化）时读取本手册并按其调用 rssh。仅涉及本地操作时不使用本 skill。
 ---
 
 # rssh — 带工作区配置的 ssh（agent 用 Bash 直接调用）
@@ -71,6 +71,52 @@ rssh --annotate --imgw=1920 --imgh=1080
   ②`rssh --annotate`（marks 缺省读该文件；`--imgw/--imgh` 传截图 PNG 宽高，自动等比换算物理屏幕）。
 - 标注画在**用户正在看的物理屏幕**上（红框+编号，透明点击穿透不抢焦点，默认 5s 自愈消退，--dur 可调）——仅教学/指认场景使用。
 - `--max-width=N` 降采样（需远程 ImageMagick）；`--display=:0` 指定显示器。
+- 这两个动词走 Unix（DISPLAY/Wayland），**Windows 远程不可用**——Windows 用下面的 --ua* 族。
+
+## 远程 GUI 自动化：--ua*（Windows 远程专用；VM 内应用的截图/点击/键盘）
+
+前提：远程是 Windows（默认 shell 为 Git Bash）。先跑一次 `rssh --ua-setup`（幂等）：把 GUI 引擎
+（mouse2.ps1）推到远端 `<uaDir>/`（缺省 = root 去尾斜杠 + `/ua`，可用 `rssh --set uaDir=/远程/ua路径` 覆盖），
+并创建交互计划任务 **umouse2**（步骤引擎）与 **uajob**（GUI 启动器）——任务跑在控制台会话，
+GUI 窗口在远程桌面上真实可见；ssh 会话直拉 GUI 无桌面，所以启动程序要走 `--ualaunch`。
+
+```bash
+rssh --ua-setup                        # 一次性布防（幂等，可重复跑）
+rssh --ualaunch notepad                # 把 GUI 程序拉到控制台会话（Start-Process，参数跟在 exe 后）
+rssh --uashot notepad demo1            # 激活窗口→只截该窗口→PNG 落 .zcode/shot/ua/demo1.png，
+                                       #   stdout 打印元数据 JSON（rect/imgw/imgh/hwnd/activated/title/png 路径）
+rssh --uaclick notepad 300 200         # 按【截图坐标系】点击（自动换算物理坐标；先激活再点；dbl=双击 r=右键）
+rssh --uakey notepad 13                # 激活窗口后敲单键（vk=虚拟键码）
+rssh --uauni 65                        # 向前台窗口注入 Unicode 字符（65='A'，也可直接给字符）
+rssh --uacombo 17 65                   # 组合键（Ctrl=17 Alt=18 Shift=16 Win=91）
+rssh --ua steps.json [--ua-pull]       # 批量步骤；--ua-pull 把步骤里 name 对应 PNG 全部拉回 .zcode/shot/ua/
+```
+
+**典型 agent 循环**：`--ualaunch <exe>` 启动 → `--uashot <win> tag` → Read 看 PNG + 元数据算坐标 →
+`--uaclick/--uakey/--uauni/--uacombo` 操作 → 再 `--uashot` 验证。坐标永远是最近一次该窗口 appshot
+截图里的像素坐标（元数据的 imgw/imgh 是缩放基准）。
+
+常用 vk 速查：Enter=13 Esc=27 Tab=9 Backspace=8 Del=46 方向键=37/38/39/40 F5=116；
+组合键修饰：Ctrl=17 Alt=18 Shift=16 Win=91。
+
+批量 steps.json（数组，元素=步骤对象）：`{"t":"appshot","win":"<进程名或标题子串>","name":"tag"}`、
+`{"t":"appclick|appdbl|aprclick","win":...,"x":...,"y":...}`（截图坐标→自动激活+换算物理坐标）、
+`{"t":"appkey","win":...,"vk":...}`、`{"t":"uni","c":<码点>}`、`{"t":"combo","m":<修饰vk>,"k":<键vk>}`、
+`{"t":"key","vk":...}`、`{"t":"wait","ms":800}`、`{"t":"shot","name":"tag"}`（全屏）。
+产物 name 仅限字母/数字/`_`/`-`/`.`（≤40 字符），带不带 `.png` 后缀均可（推送前统一剥除，
+远端按 `<name>.png` 落盘）。
+
+坑与约定：
+
+- **组合键前先点一下**：`--uashot` 的窗口激活会轻敲 Alt，记事本等应用的菜单栏会留住键盘焦点，
+  紧跟的 `--uacombo` 会被菜单吞掉——combo 前先 `--uaclick` 客户区（批量 steps 里 appclick 在
+  combo 前则天然无此问题）。
+- `--uauni/--uacombo` 打给**当前前台窗口**（不激活）；`--uaclick/--uakey` 才做激活。
+- `--ualaunch` 每次重写远端 job.ps1（scratch 语义）；启动失败会以 EXC 形式回报（exit 3）。
+- 退出码：0 成功；2 用法/缺 --ua-setup；3 日志含 EXC（步骤异常）/-FAIL（窗口找不到）；
+  4 done 标记轮询超时（30s，批量按 wait 总和自动放宽）。
+- win 匹配：进程名（`notepad`、`mspaint`，忽略大小写，可带 .exe）或窗口标题子串；多窗口取最大者。
+  核对进程名：`rssh "MSYS_NO_PATHCONV=1 tasklist | grep -i <名>"`。
 
 ## 错误契约（防重试循环）
 

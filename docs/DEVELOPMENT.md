@@ -27,7 +27,8 @@ npm test        # node --test test/（单元 + 集成，约 30s）
 lib/        领域逻辑：纯函数优先，可单测，禁止 import scripts/
 scripts/    进程入口：mcp-server（协议+处理器）、tool-defs（工具契约数据）、两个钩子
 test/       node:test 套件（unit 纯函数；integration 真实进程 spawn）
-tools/      开发辅助（check.mjs）
+tools/      开发辅助（check.mjs）与远端资产（mouse2.ps1：--ua* 步骤引擎，--ua-setup 推送；
+            改动需重跑 --ua-setup 才在远端生效）
 docs/       架构与规范（本目录）
 ```
 
@@ -172,11 +173,20 @@ toolAnnotate 处理器（预检 + setsid 启动两段 sshRun）→ 集成三路�
   失败形态（被拒/取消/超时/无文件/缺 gi）的真实触发与文案核对、GNOME 50.1 上旧直连确删后
   级联仍出图；E3 增补真机项：Wayland 真机会话（GNOME/KDE）screenshot 不再走 import/maim/scrot
   且 portal 备胎正常出图、纯 X11 真机采集器真实失败时 capture-failed 文案核对。
+- UA 域（--ua\*，1.1.0）的分层：**单测钉住的**——uaDirFor 派生优先级、uaDirWindows 形态换算、
+  uaLogProblems 命中/零误报矩阵、normalizeUaSteps 的 name 剥 .png 与白名单（防远端
+  out/<name>.png 两头错位）、mouse2.ps1 静态断言（资产根必须 $PSScriptRoot 派生、硬编码
+  机器路径绝迹——1.1.0 修正的防回归；Resolve-AppStep 换算单源；steps2/log2/done2 协议名
+  两端同源）+ PowerShell AST Parser 语法自检（对应 screenshot 的 sh -n / py_compile 先例，
+  无 powershell 环境跳过）。**真机待实测项**（引擎与任务的交互行为无法离线构造）：
+  --ua-setup 布防→全动词循环端到端（MSYS 路径转换双保险、schtasks /it /rl HIGHEST 交互任务、
+  窗口激活/DPI/Alt 焦点坑）、mouse2.ps1 引擎级重构（Resolve-AppStep 提取）后的行为复核。
 
 ## 9. 已知边界（改动前先读）
 
 - 宿主对单次工具调用 ~30s 超时、后台 Bash 任务结束时宿主会唤醒 agent（看门狗依赖此能力）——所有"等待/唤醒"设计围绕这两个事实。
-- 远程仅支持 POSIX 主机与 POSIX 登录 shell（fish/csh 会告警）。
+- 远程默认支持 POSIX 主机与 POSIX 登录 shell（fish/csh 会告警）；--ua\* 动词族是唯一例外，
+  专为 Windows 远程（默认 shell 为 Git Bash）设计，其余动词不假定 Windows。
 - 后台任务的主动唤醒依赖看门狗（本地 ssh + 宿主后台任务机制）；看门狗未启动时只有"下一次对话兜底注入"。
 - 单工作区单主机；互传是单次复制而非同步；Windows OpenSSH 无连接复用。
 

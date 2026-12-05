@@ -1,4 +1,5 @@
 node_modules/
 *.tmp
+*.bak
 *.local
 .DS_Store

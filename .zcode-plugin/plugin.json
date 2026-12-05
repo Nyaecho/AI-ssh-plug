@@ -1,7 +1,7 @@
 {
   "name": "remote-ssh",
-  "version": "1.0.0",
-  "description": "agent 的 SSH 通道 CLI（rssh）：Bash 直接调用，除 --set/--shot/--annotate 外一切原样传入远程；配置/截图标注/安装自愈一体化，用法手册以 remote-ssh skill 按需加载。不拦截不引导任何本地操作。",
+  "version": "1.1.0",
+  "description": "agent 的 SSH 通道 CLI（rssh）：Bash 直接调用，除 --set/--shot/--annotate/--ua* 外一切原样传入远程；配置/截图标注/Windows 远程 GUI 自动化/安装自愈一体化，用法手册以 remote-ssh skill 按需加载。不拦截不引导任何本地操作。",
   "author": {
     "name": "Local developer"
   },
